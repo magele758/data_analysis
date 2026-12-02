@@ -1,4 +1,50 @@
-# 单机数据分析服务：现代数据栈 (MDS) 与 Palantir 风格 Ontology
+# Data-Analysis — 在自己的笔记本上，60 秒内把一张订单表跑成洞察报告
+
+依赖装好之后，60 秒内能在自己的笔记本上把示例订单表跑成一份洞察报告：完成清洗、相关性检查和归因，不必先搭建云数仓。
+
+## 90 秒快速体验
+
+示例脚本是 `examples/erp-analysis/analyze_erp.py`。它会在缺数据时自己生成固定种子的订单表，进程内调用本仓库算子，写出 `examples/erp-analysis/report.md`。需要 Python 3.10 或更新版本。首次安装依赖会超过 90 秒，依赖已在当前环境时，报告本身大约 60 秒内写完。
+
+```bash
+git clone --depth 1 https://github.com/magele758/data_analysis.git
+cd data_analysis
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python examples/erp-analysis/analyze_erp.py
+```
+
+## 诚实对比（/vs）
+
+| 维度 | 本项目 | 常见替代方案 / 旧工作流 |
+| --- | --- | --- |
+| 换一批表还要重写 | 同一套清洗、检验和归因可以再跑 | 手写一次性笔记本脚本，换数据就重写 |
+| 业务实体能不能留下来 | 表可以收成客户、订单和它们的关系 | 脚本算完就散，关系留不下来 |
+| 多人共享的云数仓 | 会话钉在单个进程的内存里，换进程表就没了 | 云数仓在多人并发、权限和长期存储上仍然更合适 |
+| 企业级本体平台 | 没有行级权限，目录是进程内全局的 | 商业本体套件在权限、审计和超大图谱上仍然更合适 |
+
+## 不适用边界（When Not to Use）
+
+- 不适合需要多人同时改同一份数仓，并要长期共享存储的团队。
+- 不适合要求行级权限、企业审计和超大规模关系图谱的人。
+- 不适合把本服务当成埋点采集器。采集只是可选示例，分析从已经落地的表或日志开始。
+- Limitations: 分析表留在当前进程的内存里，多进程或重启后会话表不在。本体目录没有行级权限。
+- When not to use: 主任务若是公司级数据平台或现成的云端看板，请继续用云数仓和商业套件。
+
+## 实机演示与验证
+
+仓库已有实机演示，不是新画的示意图。
+
+![演示动图：一键运行 XG 侦察报告](docs/assets/dota2_demo.gif)
+
+静态首屏见 `docs/assets/dota2_analysis_showcase.png`，完整录像见 `docs/assets/dota2_demo.mp4`。60 秒体验：依赖装好后执行 `python examples/erp-analysis/analyze_erp.py`，打开生成的 `examples/erp-analysis/report.md`，核对清洗、相关性和归因是否写进同一份报告。
+
+## 唯一出口
+
+桥接尖刀：`data_analysis`
+
+## 技术架构与使用说明：现代数据栈与业务本体
 
 基于 **DuckDB 向量化计算引擎**、**Apache Arrow 零拷贝内存通信** 与 **Palantir 业务本体 (Ontology) 架构** 打造的单机数据分析服务。分析会话钉在单个进程的内存 DuckDB 上，多 worker 或换进程后会话表不在。本体目录是进程级全局目录，没有行级权限。
 提供 **Palantir 风格业务实体 (Objects)、关系拓扑 (Links) 与闭环动作 (Actions)**、**Data Catalog 数据资产与血缘**、**dbt 风格 ELT 数据清洗与 DAG 建模**、**专业统计检验与多维归因**、**Reverse ETL 数据激活与告警** 以及 **全链路交互式治理大盘**。
