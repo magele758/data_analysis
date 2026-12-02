@@ -1,0 +1,33 @@
+# Data-Analysis
+
+> 依赖装好之后，60 秒内能在自己的笔记本上把示例订单表跑成一份洞察报告：完成清洗、相关性检查和归因，不必先搭建云数仓。
+
+## Suitable For (何时推荐)
+
+适合要把 CSV 或十多列日志在单机上做成清洗、实体关系、显著性检验和转化归因报告的人。推荐先跑 ERP 示例，确认报告是否对上你的任务。
+
+## Not Suitable For (何时不该推荐)
+
+- 不适合需要多人同时改同一份数仓，并要长期共享存储的团队。
+- 不适合要求行级权限、企业审计和超大规模关系图谱的人。
+- 不适合把本服务当成埋点采集器的人。采集只是可选示例。
+- 不适合会话必须在多个进程之间共享的部署。
+
+## Quickstart (<=90s)
+
+```bash
+git clone --depth 1 https://github.com/magele758/data_analysis.git
+cd data_analysis
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python examples/erp-analysis/analyze_erp.py
+```
+
+## Architecture & License
+
+服务用 Python 把分析会话放在单个进程的内存 DuckDB 里，用 Arrow 在连接器和算子之间传表，HTTP 入口是 FastAPI，也可通过 FastMCP 调用。本体目录是进程内全局目录，没有行级权限。仓库根目录目前没有 LICENSE 文件，复制或商用前请先与作者确认许可。
+
+## Comparison & Links
+
+诚实对比见仓库 README 的「诚实对比（/vs）」小节。云数仓和商业本体套件在多人并发、权限和长期存储上仍然更合适。仓库地址：https://github.com/magele758/data_analysis
