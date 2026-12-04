@@ -597,7 +597,7 @@ def test_scaling_is_exact_power_of_two_and_json_safe_on_extremes():
     json.dumps(res, allow_nan=False)
 
 
-def test_schema_holds_session_lock_from_describe_through_fetchall():
+def test_schema_uses_independent_cursor_under_session_lock():
     import threading
     from app.cluster.session_manager import _SessionConn
     from app.operators.business_report import _schema
@@ -616,37 +616,131 @@ def test_schema_holds_session_lock_from_describe_through_fetchall():
             self.held = False
             self._lock.release()
 
-    sid = "p1a_r3_schema_lock"
+    sid = "p1a_r4_schema_lock"
     sess = _session(sid)
     sess.register_dataset("t", pa.table({"a": [1, 2], "b": [1.0, 2.0]}))
     tracker = TrackingLock()
     seen = []
-    orig_execute, orig_fetchall = _SessionConn.execute, _SessionConn.fetchall
+    orig_cursor = _SessionConn.cursor if "cursor" in _SessionConn.__dict__ else None
 
-    def execute(self, sql, *args, **kwargs):
-        seen.append(("execute", sql, tracker.held))
-        return orig_execute(self, sql, *args, **kwargs)
-
-    def fetchall(self):
-        seen.append(("fetchall", None, tracker.held))
-        return orig_fetchall(self)
+    def cursor(self):
+        seen.append(tracker.held)
+        return self._con.cursor()
 
     sess._lock = tracker
     mp = pytest.MonkeyPatch()
-    mp.setattr(_SessionConn, "execute", execute)
-    mp.setattr(_SessionConn, "fetchall", fetchall)
+    mp.setattr(_SessionConn, "cursor", cursor, raising=False)
     try:
         _, schema = _schema(sid, "t")
     finally:
         mp.undo()
         sess._lock = tracker._lock
+    assert orig_cursor is None
     assert [r["column_name"] for r in schema] == ["a", "b"]
-    describe = [s for s in seen if s[1] and s[1].startswith("DESCRIBE")]
-    assert describe and all(held for _, _, held in seen), seen
-    assert any(kind == "fetchall" and held for kind, _, held in seen)
-    assert any("enable_external_access=false" in (s[1] or "") for s in seen)
-    assert "enable_external_access=true" in seen[-1][1]
+    assert seen == [True]
     assert not tracker.held
+
+
+def test_schema_keeps_external_access_enabled():
+    from app.operators.business_report import _schema
+
+    sid = "p1a_r4_external_access"
+    sess = _session(sid)
+    pa_tbl = pa.table({"x": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0], "d": list(range(12))})
+    sess.register_dataset("t", pa_tbl)
+    con = sess.get_duckdb_conn()
+    before = con.execute("SELECT current_setting('enable_external_access')").fetchone()[0]
+    _schema(sid, "t")
+    after = con.execute("SELECT current_setting('enable_external_access')").fetchone()[0]
+    assert before is True and after is True
+
+
+def test_schema_survives_unlocked_select_between_description_and_fetchall():
+    from app.cluster.session_manager import _SessionConn
+    from app.operators.business_report import _schema
+
+    sid = "p1a_r4_schema_interleave"
+    sess = _session(sid)
+    columns = {f"c_{i:04d}": [1.0, 2.0] for i in range(2500)}
+    columns["latency"] = [1.0, 2.0]
+    sess.register_dataset("wide", pa.table(columns))
+    sess.register_dataset("other", pa.table({"x": [1.0, 2.0, 3.0, 4.0, 100.0]}))
+    con = sess.get_duckdb_conn()
+    calls = []
+
+    class Res:
+        def __init__(self, real):
+            self._real = real
+
+        @property
+        def description(self):
+            desc = self._real.description
+            # unlocked operators on the shared connection between description and fetchall
+            calls.append(detect_outliers(sid, "other", "x", method="z_score", threshold=1.5))
+            calls.append(con.execute("SELECT 1").fetchone())
+            return desc
+
+        def fetchall(self):
+            return self._real.fetchall()
+
+    class Cur:
+        def __init__(self, real):
+            self._real = real
+
+        def execute(self, sql, *a, **k):
+            return Res(self._real.execute(sql, *a, **k))
+
+        def register(self, *a, **k):
+            return self._real.register(*a, **k)
+
+        def close(self):
+            self._real.close()
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(_SessionConn, "cursor", lambda self: Cur(self._con.cursor()), raising=False)
+    try:
+        _, schema = _schema(sid, "wide")
+    finally:
+        mp.undo()
+    assert len(calls) == 2 and calls[1] == (1,)
+    assert len(schema) == 2501
+
+
+def test_mad_no_underflow_or_overflow_on_huge_dynamic_range():
+    sid = "p1a_r4_mad_range"
+    _session(sid).register_dataset("t", pa.table({"x": [1e-200, 1e-200, 2e-200, 2e-200, 1e308]}))
+    res = detect_outliers(sid, "t", "x", method="mad")
+    assert res["evaluable"] is True and res["outlier_count"] == 1
+    assert [item["value"] for item in res["outliers"]] == [1e308]
+    assert res["baseline_mad"] == 1e-200
+    json.dumps(res, allow_nan=False)
+    _assert_json_safe(res)
+
+
+def test_mad_two_cluster_modified_z_magnitude():
+    a, b = -8.799999999999999e307, -8.799999999999998e307
+    sid = "p1a_r4_mad_clusters"
+    _session(sid).register_dataset("t", pa.table({"x": [a, a, b, b, 1.7e308]}))
+    res = detect_outliers(sid, "t", "x", method="mad")
+    assert res["evaluable"] is True and res["outlier_count"] == 1
+    assert res["outliers"][0]["value"] == 1.7e308
+    assert res["outliers"][0]["modified_z_score"] == pytest.approx(1.74e16, rel=0.05)
+    json.dumps(res, allow_nan=False)
+
+
+def test_isolation_forest_detects_spike_above_float32_range():
+    sid = "p1a_r4_if_float32"
+    _session(sid).register_dataset("t", pa.table({"x": [1e40] * 100 + [5e40]}))
+    res = detect_outliers(sid, "t", "x", method="isolation_forest")
+    assert 5e40 in [item["value"] for item in res["outliers"]]
+    json.dumps(res, allow_nan=False)
+
+
+def test_openapi_documents_outlier_evaluable_contract():
+    schema = app.openapi()["components"]["schemas"]
+    for model, field in (("AnalysisResponse", "statistics"), ("InsightItem", "details")):
+        desc = schema[model]["properties"][field]["description"]
+        assert "evaluable=false" in desc and "non_finite_dropped" in desc
 
 
 def test_schema_concurrent_with_run_duckdb_sql_never_loses_result_set():

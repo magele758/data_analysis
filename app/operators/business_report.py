@@ -34,24 +34,23 @@ def _schema(session_id, table):
         sess = SessionManager().get_session(session_id)
         if not sess:
             raise ValueError('session not found')
-        # Direct connection: run_duckdb_sql would cap DESCRIBE rows at 2500 columns.
-        # Hold the session lock from execute() through fetchall(): the shared connection
-        # cannot interleave another result set (DuckDB "No open result set").
+        # run_duckdb_sql would cap DESCRIBE rows at 2500 columns. Use an independent cursor so
+        # unlocked operators on the shared connection cannot clobber this result set. DESCRIBE
+        # reads in-memory catalog metadata only; never touch enable_external_access (irreversible).
         con = sess.get_duckdb_conn()
         with sess._lock:
+            cur = con.cursor()
             try:
-                con.execute('SET enable_external_access=false')
-            except duckdb.Error:
-                pass
-            try:
-                cur = con.execute(f'DESCRIBE {safe}')
-                names = [d[0] for d in cur.description]
-                schema = [dict(zip(names, row)) for row in cur.fetchall()]
+                # Arrow datasets are connection-local views: re-register the same table (zero-copy)
+                # on this cursor so it resolves the name without touching the shared connection.
+                meta = sess.datasets.get(table)
+                if meta is not None:
+                    cur.register(table, meta.table)
+                res = cur.execute(f'DESCRIBE {safe}')
+                names = [d[0] for d in res.description]
+                schema = [dict(zip(names, row)) for row in res.fetchall()]
             finally:
-                try:
-                    con.execute('SET enable_external_access=true')
-                except duckdb.Error:
-                    pass
+                cur.close()
     except Exception as exc:
         raise ValueError('数据表不存在或会话已失效，请重新导入') from exc
     if any(r['column_name'] in ('__date','__metric') for r in schema):
