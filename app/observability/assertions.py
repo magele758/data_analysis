@@ -1,14 +1,12 @@
-from decimal import Context, Decimal, InvalidOperation, localcontext
+from decimal import Context, Decimal, DecimalException, InvalidOperation, localcontext
 from typing import Dict, List, Any, Optional, Tuple
-import logging
 import math
 import re
+import struct
 import duckdb
 import time
 
 from app.engine.sql_guard import safe_ident, safe_table_ref
-
-logger = logging.getLogger("app.observability.assertions")
 
 MAX_IN_SET_VALUES = 200
 MAX_REGEX_PATTERN_LEN = 500
@@ -79,17 +77,11 @@ def _describe_columns(
 
 def _type_family(col_type: str) -> str:
     # Non-scalar first. DECIMAL(10,2) is scalar; DECIMAL(10,2)[] and DECIMAL(10,2)[2] are not.
-    upper = col_type.upper()
-    if (
-        "[" in upper
-        or "]" in upper
-        or (
-            "(" in upper
-            and upper.split("(", 1)[0].strip() in _COMPOSITE_BASES
-        )
-    ):
-        return "non_scalar"
+    # Only a trailing ] (array/list suffix) or a composite base counts: ENUM labels may hold brackets.
+    upper = col_type.strip().upper()
     base = upper.split("(", 1)[0].strip()
+    if upper.endswith("]") or base in _COMPOSITE_BASES:
+        return "non_scalar"
     if base in _NUMERIC_TYPES:
         return "numeric"
     if base == "BOOLEAN":
@@ -116,7 +108,7 @@ def _parse_decimal(value: Any) -> Optional[Decimal]:
         return None
     try:
         parsed = Decimal(str(value))
-    except (ValueError, OverflowError, InvalidOperation, TypeError):
+    except (ValueError, OverflowError, DecimalException, TypeError):
         return None
     if not parsed.is_finite():
         return None
@@ -126,6 +118,8 @@ def _parse_decimal(value: Any) -> Optional[Decimal]:
 def _exact_int(value: Any, low: int, high: int) -> Optional[int]:
     parsed = _parse_decimal(value)
     if parsed is None:
+        return None
+    if parsed != 0 and parsed.adjusted() > 40:
         return None
     exponent = parsed.as_tuple().exponent
     if not isinstance(exponent, int):
@@ -141,7 +135,7 @@ def _exact_int(value: Any, low: int, high: int) -> Optional[int]:
             return None
     try:
         integer = int(parsed)
-    except (ValueError, OverflowError, InvalidOperation, TypeError):
+    except (ValueError, OverflowError, DecimalException, TypeError):
         return None
     if integer < low or integer > high:
         return None
@@ -152,34 +146,46 @@ def _decimal_param(value: Any, precision: int, scale: int) -> Optional[str]:
     parsed = _parse_decimal(value)
     if parsed is None or precision < 1 or scale < 0 or scale > precision:
         return None
-    limit = Decimal(10) ** (precision - scale)
-    quantum = Decimal(10) ** -scale
+    if parsed == 0:
+        return "0"
+    # Cheap exponent screen: never run arithmetic on values far outside the type.
+    if parsed.adjusted() >= precision - scale:
+        return None
     try:
-        if abs(parsed) >= limit:
-            return None
         with localcontext(_DECIMAL_CTX):
+            limit = Decimal(10) ** (precision - scale)
+            quantum = Decimal(10) ** -scale
+            if parsed.copy_abs() >= limit:
+                return None
             if parsed != parsed.quantize(quantum):
                 return None
-    except (ValueError, OverflowError, InvalidOperation, TypeError):
+            return format(parsed, "f")
+    except (ValueError, OverflowError, DecimalException, TypeError):
         return None
-    return format(parsed, "f")
 
 
 def _float_param(value: Any, float_type: str) -> Optional[float]:
     parsed = _parse_decimal(value)
     if parsed is None:
         return None
+    if parsed != 0 and (parsed.adjusted() > 310 or parsed.adjusted() < -330):
+        return None
     limit = _FLOAT32_MAX if float_type == "FLOAT" else _FLOAT64_MAX
     try:
-        if abs(parsed) > limit:
-            return None
+        with localcontext(_DECIMAL_CTX):
+            if parsed.copy_abs() > limit:
+                return None
         number = float(parsed)
-    except (ValueError, OverflowError, InvalidOperation, TypeError):
-        return None
-    if not math.isfinite(number):
-        return None
-    # Underflow would become 0 and falsely match a zero cell.
-    if number == 0.0 and parsed != 0:
+        if not math.isfinite(number):
+            return None
+        # Underflow would become 0 and falsely match a zero cell.
+        if number == 0.0 and parsed != 0:
+            return None
+        if float_type == "FLOAT":
+            number32 = struct.unpack("!f", struct.pack("!f", number))[0]
+            if not math.isfinite(number32) or (number32 == 0.0 and parsed != 0):
+                return None
+    except (ValueError, OverflowError, DecimalException, TypeError, struct.error):
         return None
     return number
 
@@ -187,7 +193,7 @@ def _float_param(value: Any, float_type: str) -> Optional[float]:
 def _numeric_bindings(values: List[Any], col_type: str) -> Tuple[List[Any], Optional[str]]:
     """Bind only values the column type can store exactly.
 
-    Integer and DECIMAL parameters are later wrapped in CAST(? AS <column type>)
+    Integer, DECIMAL and FLOAT parameters are later wrapped in CAST(? AS <column type>)
     so a sibling float cannot promote the IN-list to DOUBLE.
     """
     upper = col_type.upper().strip()
@@ -211,7 +217,8 @@ def _numeric_bindings(values: List[Any], col_type: str) -> Tuple[List[Any], Opti
         return bound, cast
     float_type = "FLOAT" if base in {"FLOAT", "REAL"} else "DOUBLE"
     bound = [item for item in (_float_param(v, float_type) for v in values) if item is not None]
-    return bound, None
+    # A 32-bit column must compare against a 32-bit value, not a DOUBLE.
+    return bound, ("FLOAT" if float_type == "FLOAT" else None)
 
 
 def _boolean_param(value: Any) -> Optional[bool]:
@@ -384,7 +391,7 @@ class DataQualityAssertions:
 
     @staticmethod
     def _scan_error(exc: Exception) -> QualityScanError:
-        logger.warning("quality scan failed: %s", type(exc).__name__)
+        # No logging: configure_logging() writes to stdout and would corrupt MCP stdio.
         return QualityScanError(
             "Quality scan failed (%s); details are withheld to avoid leaking cell values"
             % type(exc).__name__

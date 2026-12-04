@@ -738,3 +738,209 @@ def test_assert_data_quality_exception_path_writes_no_stdout(capsys, monkeypatch
     assert json.loads(text) == {"status": "error", "message": "Quality assertion failed"}
     assert "should-not-leak" not in text
     assert "SECRET" not in text
+
+
+# ---------------- audit round 3: stdio purity, exact decimals, FLOAT, ENUM ----------------
+
+import decimal
+import os
+import subprocess
+import sys
+import threading
+
+from app.observability.assertions import _type_family
+
+
+def _typed_con(ddl, insert_sql=None, params=None, table="t3"):
+    con = duckdb.connect()
+    con.execute(f"CREATE TABLE {table} ({ddl})")
+    if insert_sql:
+        con.execute(insert_sql, params or [])
+    return con
+
+
+def test_decimal38_maximums_match_exact_string_whitelist():
+    max0 = "9" * 38
+    max20 = "9" * 18 + "." + "9" * 20
+    con = _typed_con(
+        "a DECIMAL(38,0), b DECIMAL(38,20)",
+        f"INSERT INTO t3 VALUES ({max0}, {max20}), (-{max0}, -{max20})",
+    )
+    res = _suite(con, [
+        {"type": "in_set", "column": "a", "values": [max0, "-" + max0]},
+        {"type": "in_set", "column": "b", "values": [max20, "-" + max20]},
+    ], table="t3")["assertion_results"]
+    for row in res:
+        assert row["unexpected_count"] == 0
+        assert row["passed"] is True
+
+
+@pytest.mark.parametrize("column_type", ["DECIMAL(10,2)", "DOUBLE", "FLOAT", "INTEGER"])
+def test_extreme_exponent_strings_do_not_raise_overflow(column_type):
+    con = _typed_con(f"v {column_type}", "INSERT INTO t3 VALUES (1), (2)")
+    try:
+        res = _suite(con, [
+            {"type": "in_set", "column": "v", "values": ["1e9999999999", "-1e9999999999", "1e99999999999999999999"]},
+            {"type": "row_count", "min_rows": 2, "max_rows": 2},
+        ], table="t3")
+    except decimal.DecimalException as exc:  # pragma: no cover - regression guard
+        pytest.fail(f"decimal exception escaped: {exc!r}")
+    assert res["assertion_results"][0]["unexpected_count"] == 2
+    assert res["assertion_results"][0]["passed"] is False
+    assert res["assertion_results"][1]["passed"] is True
+
+
+def test_zero_with_huge_exponent_is_cheap_and_matches_zero():
+    con = _typed_con("d DECIMAL(10,2), x DOUBLE", "INSERT INTO t3 VALUES (0, 0)")
+    res = _suite(con, [
+        {"type": "in_set", "column": "d", "values": ["0e9999999999"]},
+        {"type": "in_set", "column": "x", "values": ["0e9999999999"]},
+    ], table="t3")["assertion_results"]
+    assert [r["unexpected_count"] for r in res] == [0, 0]
+
+
+@pytest.mark.parametrize("column_type", ["INTEGER", "BIGINT", "HUGEINT", "DECIMAL(18,3)", "DOUBLE", "FLOAT"])
+@pytest.mark.parametrize("huge", [int("9" * 310), "9" * 310])
+def test_huge_integer_numeric_and_string_are_filtered(column_type, huge):
+    con = _typed_con(f"v {column_type}", "INSERT INTO t3 VALUES (1), (2)")
+    res = _suite(con, [
+        {"type": "in_set", "column": "v", "values": [huge]},
+        {"type": "row_count", "min_rows": 2, "max_rows": 2},
+    ], table="t3")
+    assert res["assertion_results"][0]["unexpected_count"] == 2
+    assert res["assertion_results"][1]["passed"] is True
+
+
+def test_float_column_binds_as_float32_and_underflow_never_matches_zero():
+    con = _typed_con("f FLOAT", "INSERT INTO t3 VALUES (0.1)")
+    res = _suite(con, [{"type": "in_set", "column": "f", "values": [0.1]}], table="t3")
+    assert res["assertion_results"][0]["unexpected_count"] == 0
+    assert res["assertion_results"][0]["passed"] is True
+
+    con = _typed_con("f FLOAT, d DOUBLE", "INSERT INTO t3 VALUES (0.0, 0.0)")
+    res = _suite(con, [
+        {"type": "in_set", "column": "f", "values": ["1e-50"]},
+        {"type": "in_set", "column": "d", "values": ["1e-500"]},
+        {"type": "in_set", "column": "f", "values": ["1e50"]},
+    ], table="t3")["assertion_results"]
+    assert [r["unexpected_count"] for r in res] == [1, 1, 1]
+
+
+def test_enum_with_brackets_is_scalar_but_enum_array_is_not():
+    assert _type_family("ENUM('[ready]', 'pending')") == "text"
+    for non_scalar in (
+        "ENUM('[ready]', 'pending')[]",
+        "DECIMAL(10,2)[]",
+        "DECIMAL(10,2)[2]",
+        "STRUCT(a INTEGER)",
+        "MAP(VARCHAR, INTEGER)",
+        "UNION(a INTEGER, b VARCHAR)",
+    ):
+        assert _type_family(non_scalar) == "non_scalar", non_scalar
+    assert _type_family("DECIMAL(10,2)") == "numeric"
+
+    con = duckdb.connect()
+    con.execute("CREATE TYPE st AS ENUM ('[ready]', 'pending')")
+    con.execute("CREATE TABLE t3 (s st, arr st[])")
+    con.execute("INSERT INTO t3 VALUES ('[ready]', ['pending']), ('pending', ['pending'])")
+    res = _suite(con, [
+        {"type": "in_set", "column": "s", "values": ["[ready]", "pending"]},
+        {"type": "in_set", "column": "s", "values": ["[ready]"]},
+        {"type": "in_set", "column": "arr", "values": ["pending"]},
+        {"type": "row_count", "min_rows": 2, "max_rows": 2},
+    ], table="t3")["assertion_results"]
+    assert res[0]["passed"] is True and res[0]["unexpected_count"] == 0
+    assert res[1]["passed"] is False and res[1]["unexpected_count"] == 1
+    assert res[2]["passed"] is False and "non-scalar" in res[2]["message"]
+    assert res[3]["passed"] is True
+
+
+def _stdio_session(requests):
+    """Drive `python -m app.mcp_server` over real stdio; return (frames, raw stdout lines)."""
+    root = Path(__file__).resolve().parent.parent
+    # WARNING keeps the third-party INFO request chatter out of the way: any
+    # warning our own code logs to stdout (the old _scan_error did) must show up.
+    env = {**os.environ, "PYTHONPATH": str(root), "DATA_AGENT_MCP_TRANSPORT": "stdio", "DATA_AGENT_LOG_LEVEL": "WARNING"}
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "app.mcp_server"],
+        cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True,
+    )
+    watchdog = threading.Timer(90, proc.kill)
+    watchdog.start()
+    lines = []
+    try:
+        for request in requests:
+            proc.stdin.write(json.dumps(request) + "\n")
+            proc.stdin.flush()
+            if "id" not in request:
+                continue
+            while True:  # stay in lockstep: wait for this request's response frame
+                line = proc.stdout.readline()
+                assert line, "MCP server closed stdout early"
+                if line.strip():
+                    lines.append(line.strip())
+                    try:
+                        if json.loads(line).get("id") == request["id"]:
+                            break
+                    except ValueError:
+                        continue  # polluted line: keep it for the caller's strict check
+        rest, _ = proc.communicate(timeout=30)
+        lines.extend(line for line in rest.splitlines() if line.strip())
+    finally:
+        watchdog.cancel()
+        if proc.poll() is None:
+            proc.kill()
+    return lines
+
+
+def test_stdio_scan_error_keeps_stdout_pure_json_rpc(tmp_path):
+    csv_path = tmp_path / "stdio_q.csv"
+    csv_path.write_text(f"id,status\n1,gold\n2,{SECRET}\n", encoding="utf-8")
+    session_id = "p2c_r3_stdio"
+
+    def call(req_id, name, arguments):
+        return {"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}}
+
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "r3-test", "version": "0"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        call(2, "import_excel_or_csv", {
+            "file_path": str(csv_path), "dataset_name": "stdio_q", "session_id": session_id}),
+        # VARCHAR holding non-numeric text vs numeric bounds: DuckDB raises inside the scan.
+        call(3, "assert_data_quality", {
+            "session_id": session_id, "table": "stdio_q",
+            "rules": [{"type": "between", "column": "status", "min_val": 1, "max_val": 2}]}),
+        call(4, "assert_data_quality", {
+            "session_id": session_id, "table": "stdio_q",
+            "rules": [{"type": "row_count", "min_rows": 1, "max_rows": 5}]}),
+    ]
+    lines = _stdio_session(requests)
+    frames = []
+    for line in lines:
+        frame = json.loads(line)  # any WARNING/log line fails here
+        assert frame.get("jsonrpc") == "2.0", line
+        frames.append(frame)
+    by_id = {f["id"]: f for f in frames if "id" in f}
+    assert {1, 2, 3, 4} <= set(by_id)
+    scan = json.loads(by_id[3]["result"]["content"][0]["text"])
+    assert scan["status"] == "error"
+    assert SECRET not in "\n".join(lines)
+    ok = json.loads(by_id[4]["result"]["content"][0]["text"])
+    assert ok["status"] == "success"
+    assert ok["quality_report"]["assertion_results"][0]["passed"] is True
+
+
+def test_scan_error_path_emits_no_log_records(caplog, capsys):
+    caplog.set_level(logging.DEBUG)
+    con = _con([(1, SECRET, 1, "A1")])
+    capsys.readouterr()
+    with pytest.raises(ValueError) as exc_info:
+        _suite(con, [{"type": "between", "column": "status", "min_val": 1, "max_val": 2}])
+    assert type(exc_info.value).__name__ == "QualityScanError"
+    assert [r for r in caplog.records if r.name.startswith("app.observability")] == []
+    assert capsys.readouterr().out == ""
+    assert SECRET not in str(exc_info.value)
