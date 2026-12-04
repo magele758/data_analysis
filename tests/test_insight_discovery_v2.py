@@ -1294,3 +1294,53 @@ def test_quoted_multiword_column_and_same_name_column_do_not_trigger_mutual_wait
         assert resp.status_code == 200, resp.text
         assert resp.json()["periods"]["current_start"] == "2024-02-01"
     assert _ext_access(con) is True
+
+
+def test_local_cte_same_name_as_shadowed_temp_view_does_not_deadlock():
+    from app.operators.business_report import _view_body_refs_unqualified as refs
+
+    def body(sql):
+        return f"CREATE VIEW detail_view AS {sql}"
+
+    assert refs(body("WITH sales AS (SELECT * FROM src) SELECT * FROM sales"), "sales") is False
+    assert refs(body("WITH sales AS (SELECT * FROM sales) SELECT * FROM sales"), "sales") is True
+    assert refs(body("WITH RECURSIVE sales(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM sales WHERE n < 3) "
+                     "SELECT * FROM sales"), "sales") is False
+    assert refs(body("WITH sales AS (SELECT * FROM src) SELECT * FROM main.sales"), "sales") is True
+    assert refs(body("WITH sales AS (SELECT * FROM src) SELECT * FROM temp.main.sales"), "sales") is True
+    assert refs(body("SELECT * FROM (WITH sales AS (SELECT 1 AS x) SELECT * FROM sales) q JOIN sales ON TRUE"),
+                "sales") is True
+    assert refs(body("WITH a AS (SELECT * FROM sales), sales AS (SELECT * FROM src) SELECT * FROM sales"),
+                "sales") is True
+    assert refs(body("WITH a(x) AS MATERIALIZED (SELECT 1), sales AS (SELECT * FROM src) SELECT * FROM a, sales"),
+                "sales") is False
+    assert refs(body("SELECT CAST(x AS TIME WITH TIME ZONE) AS t FROM sales"), "sales") is True
+    assert refs(body("SELECT CAST(x AS TIMESTAMP WITH TIME ZONE) AS t FROM sales"), "sales") is True
+
+    sid = "p1a_local_cte"
+    con = _session(sid).get_duckdb_conn()
+    _dated_base(con, "sales", "2024-01-01")
+    _dated_base(con, "src", "2024-02-01")
+    con.execute("CREATE VIEW detail_view AS WITH sales AS (SELECT amount, order_date FROM src) "
+                "SELECT amount, order_date FROM sales")
+    con.execute("CREATE TEMP VIEW sales AS SELECT amount, order_date FROM detail_view")
+    for name in ("detail_view", "sales"):
+        resp = _discover(sid, name)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["periods"]["current_start"] == "2024-02-01"
+    assert _ext_access(con) is True
+
+
+def test_temp_view_waits_for_other_shadowed_temp_view_before_binding():
+    sid = "p1a_temp_to_temp"
+    con = _session(sid).get_duckdb_conn()
+    con.execute("CREATE TABLE z_shadow (old_amount DOUBLE, order_date DATE)")
+    con.execute("INSERT INTO z_shadow SELECT i::DOUBLE, DATE '2024-01-01' FROM range(1, 13) t(i)")
+    _dated_base(con, "provider_src", "2024-02-01")
+    con.execute("CREATE VIEW provider AS SELECT amount, order_date FROM provider_src")
+    con.execute("CREATE TEMP VIEW z_shadow AS SELECT amount, order_date FROM provider")
+    con.execute("CREATE TEMP VIEW a_top AS SELECT amount, order_date FROM z_shadow")
+    resp = _discover(sid, "a_top")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["periods"]["current_start"] == "2024-02-01"
+    assert _ext_access(con) is True

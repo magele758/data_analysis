@@ -103,10 +103,11 @@ def _tokenize_sql(sql):
     return tokens
 
 
-def _match_temp_rel(tokens, i, target):
+def _match_temp_rel(tokens, i, target, visible_ctes=()):
     """True when tokens[i:] begins a relation reference that resolves to the temp object `target`:
     `t`, `main.t`, `temp.t`, `temp.main.t` (optionally after LATERAL/ONLY). Other catalogs
-    (`memory.main.t`, `analytics.t`) and table-function calls are not temp refs."""
+    (`memory.main.t`, `analytics.t`) and table-function calls are not temp refs. A bare name shadowed by a
+    visible local CTE is not a temp ref; qualified names are never shadowed by CTEs."""
     n = len(tokens)
     while i < n and tokens[i] in (('word', 'lateral'), ('word', 'only')):
         i += 1
@@ -121,7 +122,7 @@ def _match_temp_rel(tokens, i, target):
     if not parts or len(parts) > 3 or (i < n and tokens[i] == ('punct', '(')):
         return False
     if len(parts) == 1:
-        return parts[0] == target
+        return parts[0] == target and parts[0] not in visible_ctes
     if len(parts) == 2:
         return parts[0] in ('main', 'temp') and parts[1] == target
     return parts[0] == 'temp' and parts[1] == 'main' and parts[2] == target
@@ -134,50 +135,103 @@ _SUBQUERY_KW = frozenset(('select', 'with', 'values', 'from', 'table'))
 _FROM_ITEM_PREV_KW = frozenset(('from', 'join', 'lateral', 'only'))
 
 
+def _new_frame(mode=False, activate_cte=None):
+    return {'mode': mode, 'ctes': set(), 'activate_cte': activate_cte,
+            'cte_state': None, 'cte_recursive': False, 'cte_name': None}
+
+
 def _view_body_refs_unqualified(vsql, nm):
     """True when a view body reads `nm` as a relation (FROM/JOIN/comma-join/TABLE/PIVOT position)
     that resolves to the temp object: bare, `main.`/`temp.`/`temp.main.` qualified. String literals,
-    comments, column names, aliases, quoted-identifier internals and `memory.main.<nm>` refs never match."""
+    comments, column names, aliases, quoted-identifier internals and `memory.main.<nm>` refs never match.
+    Local CTEs (`WITH nm AS (...)`) shadow bare `nm` within their lexical paren scope (a non-recursive CTE
+    is visible only after its own body, a RECURSIVE one inside it too); qualified refs are never shadowed."""
     m = _VIEW_HEADER_RE.match(vsql)
     tokens = _tokenize_sql(vsql[m.end():] if m else vsql)
     target = _ascii_lower(nm)
-    from_stack = [False]
+    frames = [_new_frame()]
     n = len(tokens)
     for i, (kind, val) in enumerate(tokens):
+        cur = frames[-1]
+        top = cur['mode']
+        if top == 'cte_cols':
+            if kind == 'punct' and val == '(':
+                frames.append(_new_frame('cte_cols'))
+            elif kind == 'punct' and val == ')':
+                frames.pop()
+            continue
+        state = cur['cte_state']
+        if state == 'after_body':
+            if (kind, val) == ('punct', ','):
+                cur['cte_state'] = 'name'
+                continue
+            cur['cte_state'], cur['cte_recursive'] = None, False
+        elif state == 'name':
+            if (kind, val) == ('word', 'recursive'):
+                cur['cte_recursive'] = True
+                continue
+            if kind in ('word', 'ident'):
+                cur['cte_name'], cur['cte_state'] = val, 'before_as'
+                continue
+            cur['cte_state'], cur['cte_recursive'] = None, False
+        elif state == 'before_as':
+            if (kind, val) == ('punct', '('):
+                frames.append(_new_frame('cte_cols'))
+                continue
+            if (kind, val) == ('word', 'as'):
+                cur['cte_state'] = 'after_as'
+                continue
+            cur['cte_state'], cur['cte_recursive'] = None, False
+        elif state == 'after_as':
+            if kind == 'word' and val in ('not', 'materialized'):
+                continue
+            if (kind, val) == ('punct', '('):
+                if cur['cte_recursive']:
+                    cur['ctes'].add(cur['cte_name'])
+                    frames.append(_new_frame())
+                else:
+                    frames.append(_new_frame(activate_cte=cur['cte_name']))
+                cur['cte_state'] = 'after_body'
+                continue
+            cur['cte_state'], cur['cte_recursive'] = None, False
         if kind == 'punct':
-            top = from_stack[-1]
             if val == '(':
                 prev = tokens[i - 1] if i else ('', '')
                 nxt = tokens[i + 1] if i + 1 < n else ('', '')
                 if prev[0] == 'word' and prev[1] in ('extract', 'trim', 'substring', 'overlay'):
-                    from_stack.append('func')
+                    frames.append(_new_frame('func'))
                 elif top is True and not (nxt[0] == 'word' and nxt[1] in _SUBQUERY_KW) and (
                         prev == ('punct', ',') or prev == ('punct', '(')
                         or (prev[0] == 'word' and prev[1] in _FROM_ITEM_PREV_KW)):
-                    if _match_temp_rel(tokens, i + 1, target):
+                    if _match_temp_rel(tokens, i + 1, target, set().union(*(f['ctes'] for f in frames))):
                         return True
-                    from_stack.append(True)
+                    frames.append(_new_frame(True))
                 else:
-                    from_stack.append(False)
+                    frames.append(_new_frame())
             elif val == ')':
-                if len(from_stack) > 1:
-                    from_stack.pop()
+                if len(frames) > 1:
+                    done = frames.pop()
+                    if done['activate_cte'] is not None:
+                        frames[-1]['ctes'].add(done['activate_cte'])
             elif val == ',' and top is True:
-                if _match_temp_rel(tokens, i + 1, target):
+                if _match_temp_rel(tokens, i + 1, target, set().union(*(f['ctes'] for f in frames))):
                     return True
         elif kind == 'word':
-            top = from_stack[-1]
-            if val == 'from' and top != 'func':
+            if val == 'with':
+                if i and tokens[i - 1] in (('word', 'time'), ('word', 'timestamp')):
+                    continue
+                cur['cte_state'], cur['cte_recursive'] = 'name', False
+            elif val == 'from' and top != 'func':
                 if i and tokens[i - 1] == ('word', 'distinct'):
                     continue
-                from_stack[-1] = True
-                if _match_temp_rel(tokens, i + 1, target):
+                cur['mode'] = True
+                if _match_temp_rel(tokens, i + 1, target, set().union(*(f['ctes'] for f in frames))):
                     return True
             elif val in ('join', 'table', 'pivot', 'unpivot'):
-                if _match_temp_rel(tokens, i + 1, target):
+                if _match_temp_rel(tokens, i + 1, target, set().union(*(f['ctes'] for f in frames))):
                     return True
             elif val in _FROM_RESET_KW and top != 'func':
-                from_stack[-1] = False
+                cur['mode'] = False
     return False
 
 
@@ -196,17 +250,17 @@ def _replay_views_mixed(sb, temp_items, persistent_items, shadowed_names=()):
         for item in pending:
             is_temp, schema, name, vsql = item
             low = _ascii_lower(name)
-            if not is_temp:
-                if schema == 'main' and low in failed_temp_names:
-                    failed_p.append(item)
-                    progressed = True
-                    continue
-                if any(
-                    nm in shadowed and _view_body_refs_unqualified(vsql, nm)
-                    for nm in pending_temp
-                ):
-                    waiting.append(item)
-                    continue
+            if not is_temp and schema == 'main' and low in failed_temp_names:
+                failed_p.append(item)
+                progressed = True
+                continue
+            if any(
+                nm in shadowed and not (is_temp and nm == low)
+                and _view_body_refs_unqualified(vsql, nm)
+                for nm in pending_temp
+            ):
+                waiting.append(item)
+                continue
             try:
                 _exec_view_sql(sb, vsql)
             except duckdb.CatalogException:
