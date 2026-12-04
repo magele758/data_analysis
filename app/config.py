@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     MCP_SERVER_NAME: str = "data-analysis-service"
     MCP_TRANSPORT: str = "stdio"
     MCP_SSE_PORT: int = 8001
+    MCP_HOST: str = "127.0.0.1"
+    MCP_PATH: str = "/mcp"
     
     # In-memory session & TTL settings
     SESSION_TTL_SECONDS: int = 1800

@@ -29,6 +29,21 @@ function persistSession(value) {
 
 function restoreSession() {
   const input = sessionInput();
+  const params = new URLSearchParams(location.search);
+  const dataset = params.get("dataset") || "";
+  if (/^[A-Za-z0-9_]{1,64}$/.test(dataset)) {
+    try {
+      sessionStorage.setItem("das.report.dataset", dataset);
+    } catch (err) {
+      /* private mode */
+    }
+  }
+  const fromUrl = params.get("session_id") || "";
+  if (/^[A-Za-z0-9_-]{1,64}$/.test(fromUrl)) {
+    persistSession(fromUrl);
+    input.value = fromUrl;
+    return;
+  }
   let saved = "";
   try {
     saved = localStorage.getItem(SESSION_KEY) || "";

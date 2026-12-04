@@ -203,6 +203,54 @@ def _redact_source(source_info: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             info[key] = "***"
     return info
 
+def _evict_session_aux_stores(session_id: str) -> None:
+    """Release per-session metadata/trail/DAG/ontology singletons when a session closes."""
+    if not session_id or session_id == "_global":
+        return
+    cleanups = []
+    try:
+        from app.copilot.analysis_trail import AnalysisTrailLedger
+        cleanups.append((AnalysisTrailLedger._lock, AnalysisTrailLedger._session_instances))
+    except Exception:
+        pass
+    try:
+        from app.catalog.meta_registry import MetaRegistry
+        cleanups.append((MetaRegistry._lock, MetaRegistry._session_instances))
+    except Exception:
+        pass
+    try:
+        from app.catalog.context_studio import ContextStudio
+        cleanups.append((ContextStudio._lock, ContextStudio._session_instances))
+    except Exception:
+        pass
+    try:
+        from app.catalog.lineage_tracker import LineageTracker, _lineage_session_instances
+        cleanups.append((LineageTracker._lock, _lineage_session_instances))
+    except Exception:
+        pass
+    try:
+        from app.catalog.semantic_store import SemanticMetricStore
+        cleanups.append((SemanticMetricStore._lock, SemanticMetricStore._session_instances))
+    except Exception:
+        pass
+    try:
+        from app.transform.pipeline_dag import PipelineDAG
+        cleanups.append((PipelineDAG._lock, PipelineDAG._session_instances))
+    except Exception:
+        pass
+    try:
+        from app.ontology.ontology_engine import OntologyEngine
+        cleanups.append((OntologyEngine._lock, OntologyEngine._session_instances))
+    except Exception:
+        pass
+    for lock, mapping in cleanups:
+        try:
+            with lock:
+                mapping.pop(session_id, None)
+        except Exception:
+            pass
+
+
 class SessionManager:
     """Singleton manager for multi-tenant in-memory analytical sessions with auto TTL eviction."""
     
@@ -238,12 +286,15 @@ class SessionManager:
 
     def drop_session(self, session_id: str) -> bool:
         _validate_session_id(session_id)
+        sess: Optional[SessionContext] = None
         with self._lock:
             if session_id in self._sessions:
                 sess = self._sessions.pop(session_id)
-                sess.close()
-                return True
-            return False
+        if sess is not None:
+            sess.close()
+            _evict_session_aux_stores(session_id)
+            return True
+        return False
 
     def list_sessions(self) -> List[Dict[str, Any]]:
         with self._lock:
@@ -258,15 +309,17 @@ class SessionManager:
             ]
 
     def _cleanup_expired_sessions(self):
+        expired_sessions: List[tuple[str, SessionContext]] = []
         with self._lock:
-            now = time.time()
             expired_ids = [
                 sid for sid, sess in self._sessions.items()
                 if sess.is_expired(settings.SESSION_TTL_SECONDS)
             ]
             for sid in expired_ids:
-                sess = self._sessions.pop(sid)
-                sess.close()
+                expired_sessions.append((sid, self._sessions.pop(sid)))
+        for sid, sess in expired_sessions:
+            sess.close()
+            _evict_session_aux_stores(sid)
 
     def _start_cleanup_thread(self):
         def _loop():

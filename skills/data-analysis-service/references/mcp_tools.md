@@ -1,7 +1,8 @@
-# MCP Tools Specification (40 Registered Tools)
+# MCP Tools Specification (64 Registered Tools)
 
 Two ingestion paths land data in one session; all analytics run on session tables.
 Catalog / metrics / DAG / lineage are scoped per `session_id` (isolated across sessions).
+Use `tools/list` to discover the schemas exposed by the running server.
 
 | Tool Name | Category | Key Parameters | Return Value |
 | :--- | :--- | :--- | :--- |
@@ -42,6 +43,7 @@ Catalog / metrics / DAG / lineage are scoped per `session_id` (isolated across s
 | `list_session_datasets` | Catalog | `session_id` | `datasets` (source credentials redacted) |
 | `execute_data_cleaning` | Transform | `session_id`, `source_table`, `target_table`, `dedup_keys`, `fillna_rules` | `cleaning_result` (rows, removed duplicates) |
 | `create_wide_table` | Transform | `session_id`, `target_name`, `fact_table`, `dimension_joins` | `wide_table` (`wide_table_name`, `row_count`, `columns`). REST: `POST /api/v1/transform/wide` |
+| `register_dag_model` | Transform | `session_id`, `name`, `sql`, `materialization` (default `table`), `depends_on` (omitted or empty infers SQL lineage) | `status`, `model` (registered DAGModel, including dependencies). Invalid input returns `status: "error"` and `message`. REST: `POST /api/v1/transform/dag/models?session_id=…` |
 | `run_dag_pipeline` | Transform | `session_id` | `pipeline_execution` (order, results). Same-stage models run sequentially |
 | `reverse_sync_destination` | Reverse ETL | `session_id`, `source_table`, `dest_conn_str`, `dest_table_name`, `chunk_size` | `sync_result` (synced rows, status) |
 | `export_audience_cohort` | Reverse ETL | `session_id`, `source_table`, `filter_sql`, `format_type` | `audience` (`total_audience_count`, `exported_count`, `truncated`, data) |

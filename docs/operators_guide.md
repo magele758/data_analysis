@@ -64,8 +64,29 @@ HTTP 使用 `POST /api/v1/connect`，MCP 使用 `connect_and_load_db`。下面�
 ### 8. 自动化数据清洗算子 (`execute_data_cleaning`)
 * **作用**：对指定数据表执行自动去重、空值填充（均值/中位数/众数/常数）、极值缩尾截断（Winsorization）。
 
-### 9. dbt 风格 SQL DAG 建模调度算子 (`run_dag_pipeline`)
+### 9. dbt 风格 SQL DAG 建模调度算子（`register_dag_model`、`run_dag_pipeline`）
+
+通过 `connect_and_load_db` 返回的 `session_id` 调用 `register_dag_model`。传入模型名和单条只读 SQL，`materialization` 默认是 `table`。省略 `depends_on` 或传空数组时由引擎推断依赖。MCP 与 REST `POST /api/v1/transform/dag/models?session_id=…` 复用同一个会话级 DAG 注册表。注册成功返回 `status: "success"` 和 `model`，非法模型名或 SQL 返回 `status: "error"` 和 `message`。
+
+例如，源表 `raw_rankings` 的 `payload` 列包含 `items` 数组，可以将下列 SQL 注册为 `ranked_items`。随后用同一个 `session_id` 调用 `run_dag_pipeline`，再用 `duckdb_sql_sandbox` 查询 `ranked_items`。
+
+```sql
+SELECT raw.region,
+       CAST(item.value->>'rank' AS INTEGER) AS rank,
+       item.value->>'product' AS product
+FROM raw_rankings AS raw,
+     json_each(raw.payload, '$.items') AS item
+```
+
 * **作用**：基于 Kahn 拓扑排序算法，按模型依赖顺序依次物化 DAG 管道中的所有模型，支持影子表原子替换与回滚。`view` 与 `ephemeral` 建成视图；`incremental` 在提供 `unique_key` 且目标表已存在时按键合并，否则整表刷新。同一阶段的模型在同一条 DuckDB 连接上顺序执行，不是并发。`unique_key` 写入 `dag_models_meta`，重启后仍在。`depends_on` 留空时，用 SQL 血缘解析补上来源表；调用方显式传入的依赖不会被覆盖。宽表是 `POST /api/v1/transform/wide` 与 MCP `create_wide_table`，返回 `columns`。
+
+#### 启动 Streamable HTTP MCP
+
+```sh
+DATA_AGENT_MCP_TRANSPORT=streamable-http .venv/bin/python -m app.mcp_server
+```
+
+将客户端的 Streamable HTTP URL 设为 `http://127.0.0.1:8001/mcp`。使用 `DATA_AGENT_MCP_HOST`、`DATA_AGENT_MCP_SSE_PORT`、`DATA_AGENT_MCP_PATH` 可修改该地址。`http` 是 `streamable-http` 的别名，`sse` 使用同一 host 和端口。省略 transport 时使用 stdio。独立 MCP 监听默认绑定回环地址，REST API Key 配置由 REST 服务处理。
 
 ---
 

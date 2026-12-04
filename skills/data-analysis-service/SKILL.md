@@ -9,6 +9,11 @@ Provides high-performance, stateless in-memory analytics, large Excel/CSV stream
 
 ## Quick Start Workflows
 
+Run `python -m app.mcp_server` for stdio. For Streamable HTTP, run
+`DATA_AGENT_MCP_TRANSPORT=streamable-http python -m app.mcp_server` and point
+the MCP client at `http://127.0.0.1:8001/mcp`. Set `DATA_AGENT_MCP_HOST`,
+`DATA_AGENT_MCP_SSE_PORT`, or `DATA_AGENT_MCP_PATH` to override the default endpoint.
+
 ### 1. Two Ingestion Paths → One Analytical Session
 * **Path A — Database Connectors**: Call `connect_and_load_db` to connect to PostgreSQL/MySQL/MSSQL/SQLite/File with projection & predicate pushdown. `mode="materialize"` (default, ConnectorX) or `mode="scanner"` (DuckDB ATTACH + pushdown for PG/MySQL).
 * **Path A — Big Excel / CSV**: Invoke `import_excel_or_csv` with `file_path` and `dataset_name`. Omitting `sheet_name` reads the first worksheet. A sheet name that is not in the workbook is an error. Legacy `.xls` is rejected.
@@ -36,7 +41,7 @@ Provides high-performance, stateless in-memory analytics, large Excel/CSV stream
 
 ### 4. ETL / ELT Transformation & Data Cleansing
 * **Data Cleaning**: Invoke `execute_data_cleaning` to deduplicate, fill missing values (mean/median/mode), and clip outliers.
-* **DAG Pipeline**: Register SQL models and call `run_dag_pipeline` for transactional dbt-like topological modeling. Models in one stage run sequentially on the session connection. `create_wide_table` joins a fact table to dimensions and returns `columns`.
+* **DAG Pipeline**: After ingestion, call `register_dag_model(session_id, name, sql, materialization="table", depends_on=None)` with the returned session ID. For nested JSON arrays, use DuckDB `json_each` in the model query. Call `run_dag_pipeline` with the same session ID to materialize the model, then query it with `duckdb_sql_sandbox`. Models in one stage run sequentially. `create_wide_table` joins a fact table to dimensions and returns `columns`.
 
 ### 5. Analytics, Attribution, Mining & SPSS Testing
 * **EDA Profiling**: Invoke `eda_profile` for semantic types, distribution stats, and data quality scores.
@@ -68,7 +73,7 @@ Provides high-performance, stateless in-memory analytics, large Excel/CSV stream
 ## Reference Documentation
 
 - [Operators Guide](references/operators.md) - Mathematical formulations and detailed parameter options.
-- [MCP Tools Reference](references/mcp_tools.md) - Exact schema and payload definitions for all 40 MCP tools.
+- [MCP Tools Reference](references/mcp_tools.md) - Parameters and payloads for the 64 registered MCP tools.
 
 ### 5c. General evidence reports for uploaded data
 
