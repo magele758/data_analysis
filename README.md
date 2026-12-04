@@ -116,6 +116,8 @@ python examples/erp-analysis/analyze_erp.py
 ### 8. 数据处理管道演示看板 (`/dashboard`)
 按数据实际流向组织的六阶段管道：**摄取(Ingest) → 清洗(Transform) → 建模(Model) → 分析(Analyze) → 质量(Quality) → 激活(Activate)**，可一键在一个实时会话上跑通全链路。
 
+开启 `DATA_AGENT_API_KEYS` 后，打开 `/dashboard` 需在顶栏输入 API Key。Key 只存在当前浏览器标签页的 sessionStorage 中，通过 `X-API-Key` 请求头发送，不写入 URL。
+
 ---
 
 ## 🚀 快速启动指南

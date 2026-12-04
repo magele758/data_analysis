@@ -27,6 +27,8 @@
 
 > 会话是**每实例内存态**：多副本部署时需**会话亲和**（helm 已配置 `DATA_SESSION_ID` cookie 亲和），否则同一 `session_id` 的后续请求可能落到没有该会话的副本。
 
+开启 `DATA_AGENT_API_KEYS` 后，打开 `/dashboard` 需在顶栏输入 API Key。Key 只存在当前浏览器标签页的 sessionStorage 中，通过 `X-API-Key` 请求头发送，不写入 URL。
+
 ### 健康检查
 
 - `GET /health` → `{"status":"ok"}`（公开，不受鉴权影响；镜像内置 `HEALTHCHECK`）。
