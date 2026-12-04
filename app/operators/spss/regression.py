@@ -236,13 +236,15 @@ def run_spss_regression(
     # materialize at most (_MAX_CELLS // width + 1) * width <= _MAX_CELLS + width cells.
     width = len(independent_vars) + 1
     max_rows = _MAX_CELLS // width
-    rows_scanned = int(con.execute(f"SELECT COUNT(*) FROM {table_ref}").fetchone()[0])
-    if rows_scanned > max_rows:
+    counted_rows = int(con.execute(f"SELECT COUNT(*) FROM {table_ref}").fetchone()[0])
+    if counted_rows > max_rows:
         raise ValueError(_CELL_CAP_MESSAGE)
     sql = f"SELECT {cols_sql} FROM {table_ref} LIMIT {max_rows + 1}"
     raw = con.execute(sql).df()
     if len(raw) > max_rows:
         raise ValueError(_CELL_CAP_MESSAGE)
+    # Use the fetched row count so rows_scanned == rows_used + nulls_dropped under concurrent writes.
+    rows_scanned = int(len(raw))
     df = raw.dropna()
     nulls_dropped = rows_scanned - int(len(df))
 
@@ -319,7 +321,7 @@ def run_spss_regression(
 
     # OLS/Logit stay on the original scale. VIF is computed separately on a shifted,
     # centered, unit-variance copy so a large additive offset cannot ill-condition it.
-    X = sm.add_constant(X_raw, has_constant="add")
+    X = sm.add_constant(X_raw)
 
     if kind == "ols":
         model = sm.OLS(Y, X).fit()

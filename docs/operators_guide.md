@@ -107,7 +107,7 @@ DATA_AGENT_MCP_TRANSPORT=streamable-http .venv/bin/python -m app.mcp_server
 
 ### 13. 多元回归与计量经济学诊断算子 (`spss_regression_analysis`)
 * 支持 OLS 多元线性回归、二元 Logistic 回归和岭回归。OLS 保留 F 检验、系数表、VIF 和残差诊断，VIF 基于含截距列的设计矩阵计算（居中 VIF，变量加常数偏移不改变结果）。任一 VIF > 10 时，`suggested_next` 给出使用相同变量拟合 Ridge 的建议，并同时标注 MCP 工具 `spss_regression_analysis` 与 REST 端点 `/api/v1/tools/spss_regression`。完全共线时 `vif` 为 `null`，同时 `multicollinearity_warning=true`、`vif_infinite=true`；回归报告是严格 JSON，非有限数一律为 `null`。自变量超过 40 列或扫描单元格超过 500 万时返回「请先聚合再回归」，行数由 `SELECT COUNT(*)` 先查，超限时不会把数据读入内存。`alpha` 若传入，对所有 `model_type` 都必须是有限且大于零的数：MCP 返回错误，REST 返回 422（`1e999`、`NaN`、`Infinity` 同样是 422）。
-* `model_type="ridge"` 使用至少一列自变量和两行完整样本。传入有限且大于零的 `alpha` 时，`alpha_selection="fixed"`。`alpha` 按完整精度返回（`1e-7` 不会被舍入为 0）。常数目标直接返回精确解（截距等于目标、斜率为零、`r_squared=1`）；`1e308` 级常数列或大偏移特征不会产生 NaN，数值上无法表示时返回明确错误。留空时，RidgeCV 在 0.001 至 1000 之间的 25 个对数间隔值中选择，`alpha_selection="ridge_cv"`。
+* `model_type="ridge"` 使用至少一列自变量和两行完整样本。传入有限且大于零的 `alpha` 时，`alpha_selection="fixed"`。`alpha` 按完整精度返回（`1e-7` 不会被舍入为 0）。常数目标直接返回精确解（截距等于目标、斜率为零、`r_squared=1`）；`1e308` 级常数列或大偏移特征不会产生 NaN，数值上无法表示时返回明确错误。留空时，RidgeCV 在 0.001 至 1000 之间的 25 个对数间隔值中选择，`alpha_selection="ridge_cv"`。`alpha_selection` 取值为 `'fixed' | 'ridge_cv' | 'not_applicable'`：因变量为常数且未指定 `alpha` 时，`alpha` 为 `null`、`alpha_selection` 为 `'not_applicable'`，不运行交叉验证。
 * Ridge 将自变量标准化，保留因变量原单位。用 `const` 截距和 `unstandardized_B` 可在原始特征上重建预测，`standardized_beta` 给出标准化自变量的系数，常数列两种系数均为零。报告中的 `r_squared` 是训练 R²。L2 收缩使系数存在偏置，系数不可作显著性推断。报告标记 `inference="not_provided"`，不返回系数 p 值或置信区间。
 * REST `POST /api/v1/tools/spss_regression` 的 `statistics` 与 MCP `spss_regression_analysis` 的 `model_report` 使用同一报告结构。分析页选择「岭回归 Ridge」后可填写 L2 正则化强度。
 

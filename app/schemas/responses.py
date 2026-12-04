@@ -24,7 +24,7 @@ class AnalysisResponse(BaseModel):
         None,
         description=(
             "Operator-specific report. spss_regression: Ridge adds `alpha` (full precision float), "
-            "`alpha_selection` ('fixed'|'ridge_cv') and `inference`='not_provided' (no p-values/CIs). "
+            "`alpha_selection` ('fixed'|'ridge_cv'|'not_applicable'; a constant target without `alpha` gives alpha=null, 'not_applicable', no cross-validation) and `inference`='not_provided' (no p-values/CIs). "
             "OLS adds `multicollinearity_vif` (centered VIF; perfect collinearity gives vif=null, "
             "multicollinearity_warning=true, vif_infinite=true) and, when any VIF > 10, `suggested_next` "
             "{tool:'spss_regression_analysis', endpoint:'/api/v1/tools/spss_regression', model_type:'ridge', "

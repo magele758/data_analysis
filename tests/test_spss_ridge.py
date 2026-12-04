@@ -499,3 +499,47 @@ def test_cell_cap_limit_blocks_rows_added_after_count(regression_session, monkey
     assert len(fetched) == 1
     assert len(fetched[0]) == max_rows + 1
     assert len(fetched[0]) < n
+
+
+@pytest.mark.parametrize("model_type", ["ols", "ridge"])
+def test_rows_scanned_uses_fetched_rows_when_count_is_stale(regression_session, model_type):
+    rng = np.random.default_rng(7)
+    n = 40
+    x1, x2 = rng.normal(size=n), rng.normal(size=n)
+    y = 2 * x1 - x2 + rng.normal(size=n)
+    x2[:5] = np.nan
+    base = _make_table(regression_session, "stale_count", y=y, x1=x1, x2=x2)
+    session = SessionManager().get_session(base["session_id"])
+    real = session.get_duckdb_conn()
+
+    class Connection:
+        def execute(self, sql, *args):
+            if "COUNT(*)" in sql:
+                class CountResult:
+                    def fetchone(self):
+                        return (3,)  # stale: far smaller than the 40 rows actually fetched
+
+                return CountResult()
+            return real.execute(sql, *args)
+
+    session.get_duckdb_conn = lambda: Connection()
+    res = run_spss_regression(**base, dependent_var="y", independent_vars=["x1", "x2"], model_type=model_type)
+    assert res["nulls_dropped"] >= 0
+    assert res["evidence"]["rows_scanned"] == n
+    assert res["evidence"]["rows_scanned"] == res["rows_used"] + res["nulls_dropped"]
+    assert res["rows_used"] == n - 5
+
+
+@pytest.mark.parametrize("model_type", ["logistic", "ols"])
+def test_constant_independent_column_does_not_break_fit(regression_session, model_type):
+    rng = np.random.default_rng(11)
+    n = 200
+    x = rng.normal(size=n)
+    if model_type == "logistic":
+        y = (x + rng.normal(scale=0.8, size=n) > 0).astype(float)
+    else:
+        y = 3 * x + rng.normal(size=n)
+    base = _make_table(regression_session, f"const_{model_type}", y=y, x=x, one=np.ones(n))
+    res = run_spss_regression(**base, dependent_var="y", independent_vars=["x", "one"], model_type=model_type)
+    assert res["rows_used"] == n
+    assert {c["variable"] for c in res["coefficients"]} >= {"x", "one"}
