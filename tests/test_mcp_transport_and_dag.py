@@ -3,7 +3,6 @@ import json
 from unittest.mock import Mock
 
 from fastmcp import Client
-from mcp.types import LATEST_PROTOCOL_VERSION
 import pytest
 from starlette.testclient import TestClient
 
@@ -11,6 +10,26 @@ from app import mcp_server
 from app.cluster.session_manager import SessionManager
 from app.config import Settings, settings
 from app.mcp_server import mcp, run_mcp_server
+
+
+def _initialize_handshake_protocol_version() -> str:
+    """Return the newest protocol revision reachable via initialize.
+
+    mcp 2.x split LATEST_PROTOCOL_VERSION (any era, including the
+    sessionless 2026-07-28 envelope) from LATEST_HANDSHAKE_VERSION
+    (currently 2025-11-25). This test uses FastMCP's initialize +
+    session-id Streamable HTTP path, which only negotiates handshake-era
+    versions. Older SDKs treated LATEST_PROTOCOL_VERSION as that
+    handshake revision.
+    """
+    try:
+        from mcp.types.version import LATEST_HANDSHAKE_VERSION
+    except ImportError:
+        try:
+            from mcp_types.version import LATEST_HANDSHAKE_VERSION
+        except ImportError:
+            from mcp.types import LATEST_PROTOCOL_VERSION as LATEST_HANDSHAKE_VERSION
+    return LATEST_HANDSHAKE_VERSION
 
 
 async def call_tool(client, tool_name, **arguments):
@@ -195,7 +214,7 @@ def test_streamable_http_mcp_handshake_and_tool_list():
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "protocolVersion": LATEST_PROTOCOL_VERSION,
+                    "protocolVersion": _initialize_handshake_protocol_version(),
                     "capabilities": {},
                     "clientInfo": {"name": "data-agent-test", "version": "1.0"},
                 },
@@ -208,7 +227,7 @@ def test_streamable_http_mcp_handshake_and_tool_list():
             if line.startswith("data: ")
         )
         assert initialized["id"] == 1
-        assert initialized["result"]["protocolVersion"] == LATEST_PROTOCOL_VERSION
+        assert initialized["result"]["protocolVersion"] == _initialize_handshake_protocol_version()
         headers["Mcp-Session-Id"] = init.headers["Mcp-Session-Id"]
         headers["MCP-Protocol-Version"] = initialized["result"]["protocolVersion"]
 
