@@ -12,7 +12,7 @@
 | CPU/内存 | 内存密集（DuckDB 全内存 + Arrow）。建议起步 **2 vCPU / 4–8 GiB**，按数据规模上调；`DATA_AGENT_DUCKDB_MEMORY_LIMIT` 控制单实例内存上限 |
 | 持久化 | 默认无需持久卷（会话内存态、TTL 回收）。如需保留全局 Catalog/上传文件，可挂载卷到 `/app/data` |
 | 依赖服务 | 无强制外部依赖（不需要 Ray/Postgres 才能启动）；Reverse ETL / trace 导入按需连外部库 |
-| MCP | `python -m app.mcp_server`，默认 **stdio** 传输（不占网络端口）；仅在启用 SSE 时才需要 `MCP_SSE_PORT` |
+| MCP | 同进程 Streamable HTTP 挂载默认关闭。独立入口 `python -m app.mcp_server` 默认使用 **stdio**。同进程挂载只复用 8000 端口的 `/mcp`，**不监听也不占用 8001 端口**，且必须配置 `DATA_AGENT_API_KEYS`（`REQUIRE_AUTH=false` 也不允许空 Key 挂载） |
 
 ### 关键环境变量（前缀 `DATA_AGENT_`）
 
@@ -23,11 +23,22 @@
 | `DATA_AGENT_CORS_ALLOW_ORIGINS` | 允许的前端源（逗号分隔，禁止 `*`+credentials） | `http://localhost:8000,http://127.0.0.1:8000` |
 | `DATA_AGENT_DUCKDB_MEMORY_LIMIT` | DuckDB 内存上限 | `16GB` |
 | `DATA_AGENT_SESSION_TTL_SECONDS` | 会话空闲回收时间 | `1800` |
+| `DATA_AGENT_MAX_MEMORY_PER_SESSION_MB` | REST 与同进程 MCP 共用的每会话内存预算 | `4096` |
+| `DATA_AGENT_MCP_MOUNT_ENABLED` | 在 FastAPI 进程启用 Streamable HTTP MCP | `false` |
+| `DATA_AGENT_MCP_MOUNT_PATH` | 启用后的 MCP 路径 | `/mcp` |
 | `DATA_AGENT_LOG_LEVEL` | 日志级别 | `INFO` |
 
 > 会话是**每实例内存态**：多副本部署时需**会话亲和**（helm 已配置 `DATA_SESSION_ID` cookie 亲和），否则同一 `session_id` 的后续请求可能落到没有该会话的副本。
 
 开启 `DATA_AGENT_API_KEYS` 后，打开 `/dashboard` 需在顶栏输入 API Key。Key 只存在当前浏览器标签页的 sessionStorage 中，通过 `X-API-Key` 请求头发送，不写入 URL。
+
+### 同进程 MCP（可选）
+
+在现有 FastAPI 服务设置 `DATA_AGENT_MCP_MOUNT_ENABLED=true` 和 `DATA_AGENT_MCP_MOUNT_PATH=/mcp`。MCP 客户端使用 Streamable HTTP 连接 `http://<服务地址>:8000/mcp`，每个请求发送与 REST 相同的 `X-API-Key`。
+
+同一 worker 内，REST 和 MCP 共享内存中的 `session_id`、每会话默认 4096 MB 预算与 1800 秒空闲 TTL。多个 worker 的内存各自独立。使用跨协议会话时，请确保两边的请求都到达同一个 worker。MCP 的 `ontology_execute_action` 默认 `dry_run=true`，对应 REST 动作默认 `dry_run=false`。
+
+独立 Streamable HTTP / SSE 实例使用自己的监听端口，非回环接口要求配置并发送 API Key。请先确认独立端口可用，8001 可能已占用。Helm 的 `mcp-sse` 配置沿用现状。
 
 ### 健康检查
 

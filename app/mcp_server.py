@@ -6,6 +6,7 @@ import math
 import sys
 from typing import List, Optional, Dict, Any, Literal
 from fastmcp import FastMCP
+from starlette.middleware import Middleware
 from app.cluster.session_manager import SessionManager
 from app.connectors.factory import ConnectorFactory, read_source
 from app.connectors.trace_importer import TraceImporter
@@ -13,12 +14,9 @@ from app.catalog.meta_registry import TableAsset as _TA, ColumnMeta as _CM
 from app.config import settings
 from app.engine.sql_guard import safe_ident, safe_model_sql
 from app.logging_setup import configure_logging
+from app.security import APIKeyPrefixMiddleware, is_loopback_host, validate_mcp_network_auth
 
 logger = logging.getLogger("app.mcp_server")
-
-# MCP 运行在 stdio transport，日志只能写文件或 stderr
-# configure_logging() 默认写 stdout 会污染协议流，这里先导入模块让后续代码能用 logger
-configure_logging()
 from app.operators.eda import run_eda_profile
 from app.operators.variance import run_variance_decomposition
 from app.operators.correlation import run_correlation_analysis
@@ -1150,21 +1148,26 @@ def run_mcp_server(
     path: Optional[str] = None,
 ) -> None:
     transport = (transport or settings.MCP_TRANSPORT or "stdio").strip().lower()
+    if not any(getattr(handler, "_data_agent_handler", False) for handler in logging.getLogger().handlers):
+        configure_logging()
+
     if transport == "stdio":
         _redirect_stdout_log_handlers_to_stderr()
         mcp.run()
-    elif transport in {"streamable-http", "http"}:
+    elif transport in {"streamable-http", "http", "sse"}:
+        resolved_host = host or settings.MCP_HOST
+        validate_mcp_network_auth(resolved_host, settings.api_key_list)
+        options: Dict[str, Any] = {}
+        if not is_loopback_host(resolved_host):
+            # SSE has separate stream and message URLs. Guard the whole listener.
+            options["middleware"] = [Middleware(APIKeyPrefixMiddleware, path_prefix="/")]
+        if transport != "sse":
+            options["path"] = path or settings.MCP_PATH
         mcp.run(
-            transport="streamable-http",
-            host=host or settings.MCP_HOST,
+            transport="sse" if transport == "sse" else "streamable-http",
+            host=resolved_host,
             port=port or settings.MCP_SSE_PORT,
-            path=path or settings.MCP_PATH,
-        )
-    elif transport == "sse":
-        mcp.run(
-            transport="sse",
-            host=host or settings.MCP_HOST,
-            port=port or settings.MCP_SSE_PORT,
+            **options,
         )
     else:
         raise ValueError(

@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     MCP_SSE_PORT: int = 8001
     MCP_HOST: str = "127.0.0.1"
     MCP_PATH: str = "/mcp"
+    MCP_MOUNT_ENABLED: bool = False
+    MCP_MOUNT_PATH: str = "/mcp"
     
     # In-memory session & TTL settings
     SESSION_TTL_SECONDS: int = 1800

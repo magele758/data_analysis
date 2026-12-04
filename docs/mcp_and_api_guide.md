@@ -21,6 +21,14 @@
 }
 ```
 
+### FastAPI 同进程挂载（Streamable HTTP）
+
+在 FastAPI 进程配置 `DATA_AGENT_MCP_MOUNT_ENABLED=true`、`DATA_AGENT_MCP_MOUNT_PATH=/mcp` 和 `DATA_AGENT_API_KEYS`。挂载默认关闭。启用后，客户端直接连接 `http://localhost:8000/mcp`，使用 REST 的同一组 `X-API-Key`。HTTP 客户端每次请求都应带上 Key。同进程挂载只复用 8000 端口的 `/mcp`，**不监听也不占用 8001 端口**（适合 8001 已被其他服务占用的宿主机）。挂载必须配置 `DATA_AGENT_API_KEYS`，即使 `REQUIRE_AUTH=false` 也不允许空 Key 挂载，否则启动失败。
+
+例如先通过 REST `POST /api/v1/import/file` 上传 CSV，再将响应中的 `session_id` 传给 MCP 的 `list_session_datasets` 或 `duckdb_sql_sandbox`。两侧在同一 worker 共享会话及默认 4096 MB 预算、1800 秒空闲 TTL。多个 worker 之间各自持有会话。
+
+独立 HTTP / SSE 模式对非回环接口要求配置并发送 Key。启用独立监听前请检查端口占用，8001 可能已在使用中。Helm 的 `mcp-sse` 配置沿用现状。
+
 ---
 
 ## 2. 挂载至 Dify / LangChain / AutoGen (RESTful API 模式)
@@ -66,4 +74,4 @@ HTTP 分析端点使用 `AnalysisResponse`：`summary_text`、`statistics`、`ch
 
 质量规则实现 `not_null`、`unique`、`between`、`row_count`、`in_set`、`regex`，同一次请求单遍聚合。`in_set` 的 `values` 最多 200 项，`regex` 的 `pattern` 最长 500 字符（DuckDB RE2）。`values` 不允许含 `null`，空值请用 `allow_null`；引用不存在的列只让该条失败。失败只返回计数和百分比，不回传不合格样本，错误信息不含单元格原值。REST 响应模型为 `QualitySuiteResponse`。其余 type 记为失败的 `unsupported_rule`。
 
-本体查询：MCP 是 `{status, data}`，`instances` 在 `data` 里。REST 直接返回引擎对象。动作的 `dry_run`：MCP 默认 true，REST 默认 false。
+本体查询：MCP 是 `{status, data}`，`instances` 在 `data` 里。REST 直接返回引擎对象。同进程挂载时，MCP 的 `ontology_execute_action` 仍默认 `dry_run=true`，对应的 REST 动作仍默认 `dry_run=false`。跨协议调用时请显式传入所需值。
