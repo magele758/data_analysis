@@ -1,4 +1,4 @@
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Literal
 from pydantic import BaseModel, Field
 
 class ConnectDBRequest(BaseModel):
@@ -119,6 +119,14 @@ class TimeSeriesRequest(BaseModel):
     value_col: str
     horizon: int = 12
     model_type: str = "arima"
+    order: Literal["fixed", "auto"] = Field(
+        "fixed",
+        description="'fixed' fits ARIMA(1,1,1). 'auto' picks the lowest finite AIC on a bounded p,d,q grid.",
+    )
+    gap_policy: Literal["zero", "interpolate", "error"] = Field(
+        "zero",
+        description="'zero' fills calendar gaps with 0. 'interpolate' linearly interpolates them. 'error' rejects a series with missing periods.",
+    )
 
 class SQLSandboxRequest(BaseModel):
     session_id: str

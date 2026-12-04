@@ -293,9 +293,18 @@ def rfm_segmentation(session_id: str, dataset_name: str, user_col: str, date_col
     res = run_rfm_segmentation(session_id, dataset_name, user_col, date_col, amount_col)
     return json.dumps({"status": "success", "rfm": res}, ensure_ascii=False)
 
-@mcp.tool(name="timeseries_forecast", description="Time-series forecast (ARIMA-family) for a value column over a horizon. chart_spec is a Vega-Lite line with a 95% interval band built from historical_preview and forecasts.")
-def timeseries_forecast(session_id: str, dataset_name: str, time_col: str, value_col: str, horizon: int = 12, model_type: str = "arima") -> str:
-    res = run_timeseries_forecast(session_id, dataset_name, time_col, value_col, horizon, model_type)
+@mcp.tool(name="timeseries_forecast", description="Time-series forecast for a value column over a horizon. model_type 'arima' uses order='fixed' (ARIMA(1,1,1)) or order='auto' (lowest finite AIC on p,d,q in {0,1,2}x{0,1}x{0,1,2}, excluding (0,0,0), 5s budget, prefers converged fits, else falls back to (1,1,1)). gap_policy 'zero' fills calendar gaps with 0, 'interpolate' linearly interpolates them, and 'error' raises if any period is missing. Daily, weekly (about 7 days, season 52), and monthly spines are recognized. MAPE is null when holdout actuals are all zero. chart_spec is a Vega-Lite line with a 95% interval band built from historical_preview and forecasts.")
+def timeseries_forecast(session_id: str, dataset_name: str, time_col: str, value_col: str, horizon: int = 12, model_type: str = "arima", order: str = "fixed", gap_policy: str = "zero") -> str:
+    res = run_timeseries_forecast(
+        session_id,
+        dataset_name,
+        time_col,
+        value_col,
+        horizon,
+        model_type,
+        order=order,
+        gap_policy=gap_policy,
+    )
     chart_spec = ChartSpecBuilder.build_time_series_forecast_chart(
         res.get("historical_preview") or [],
         res.get("forecasts") or [],
