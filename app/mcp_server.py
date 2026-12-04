@@ -627,9 +627,10 @@ def assert_data_quality(session_id: str, table: str, rules: List[Dict[str, Any]]
         res = DataQualityAssertions.run_suite(con, table, rules)
     except ValueError as exc:
         return json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False)
-    except Exception as exc:
+    except Exception:
         # Never echo raw exception text: it may carry table cell values.
-        logger.error("assert_data_quality failed: %s", type(exc).__name__)
+        # Do not log here: configure_logging() writes to stdout and would
+        # break the MCP stdio JSON-RPC stream.
         return json.dumps({"status": "error", "message": "Quality assertion failed"})
     return json.dumps({"status": "success", "quality_report": res}, ensure_ascii=False)
 

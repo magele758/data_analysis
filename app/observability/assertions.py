@@ -1,3 +1,4 @@
+from decimal import Context, Decimal, InvalidOperation, localcontext
 from typing import Dict, List, Any, Optional, Tuple
 import logging
 import math
@@ -18,9 +19,40 @@ _NUMERIC_TYPES = frozenset({
     "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT",
     "FLOAT", "DOUBLE", "DECIMAL", "REAL", "INT", "NUMERIC",
 })
+# Inclusive bounds. A whitelist entry outside these can never equal a cell.
+_INTEGER_BOUNDS = {
+    "TINYINT": (-(2 ** 7), 2 ** 7 - 1),
+    "SMALLINT": (-(2 ** 15), 2 ** 15 - 1),
+    "INTEGER": (-(2 ** 31), 2 ** 31 - 1),
+    "INT": (-(2 ** 31), 2 ** 31 - 1),
+    "BIGINT": (-(2 ** 63), 2 ** 63 - 1),
+    "HUGEINT": (-(2 ** 127), 2 ** 127 - 1),
+    "UTINYINT": (0, 2 ** 8 - 1),
+    "USMALLINT": (0, 2 ** 16 - 1),
+    "UINTEGER": (0, 2 ** 32 - 1),
+    "UBIGINT": (0, 2 ** 64 - 1),
+    "UHUGEINT": (0, 2 ** 128 - 1),
+}
+_INTEGER_CAST = {
+    "TINYINT": "TINYINT",
+    "SMALLINT": "SMALLINT",
+    "INTEGER": "INTEGER",
+    "INT": "INTEGER",
+    "BIGINT": "BIGINT",
+    "HUGEINT": "HUGEINT",
+    "UTINYINT": "UTINYINT",
+    "USMALLINT": "USMALLINT",
+    "UINTEGER": "UINTEGER",
+    "UBIGINT": "UBIGINT",
+    "UHUGEINT": "UHUGEINT",
+}
+# Exact maxima of finite binary32 / binary64. Values beyond them cannot match.
+_FLOAT32_MAX = Decimal((2 ** 24 - 1) * 2 ** 104)
+_FLOAT64_MAX = Decimal((2 ** 53 - 1) * 2 ** 971)
 _NUMBER_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
-_INT_RE = re.compile(r"^[+-]?\d+$")
-_INT64_LIMIT = 2 ** 63
+_DECIMAL_TYPE_RE = re.compile(r"^(DECIMAL|NUMERIC)\(\s*(\d+)\s*,\s*(\d+)\s*\)$")
+_DECIMAL_CTX = Context(prec=80)
+_COMPOSITE_BASES = frozenset({"STRUCT", "MAP", "UNION", "LIST", "ARRAY"})
 _IN_SET_NULL_MESSAGE = "in_set values cannot contain null; use allow_null=true instead"
 
 
@@ -46,7 +78,18 @@ def _describe_columns(
 
 
 def _type_family(col_type: str) -> str:
-    base = col_type.split("(", 1)[0].strip()
+    # Non-scalar first. DECIMAL(10,2) is scalar; DECIMAL(10,2)[] and DECIMAL(10,2)[2] are not.
+    upper = col_type.upper()
+    if (
+        "[" in upper
+        or "]" in upper
+        or (
+            "(" in upper
+            and upper.split("(", 1)[0].strip() in _COMPOSITE_BASES
+        )
+    ):
+        return "non_scalar"
+    base = upper.split("(", 1)[0].strip()
     if base in _NUMERIC_TYPES:
         return "numeric"
     if base == "BOOLEAN":
@@ -60,19 +103,115 @@ def _text_param(value: Any) -> str:
     return str(value)
 
 
-def _numeric_param(value: Any) -> Optional[Any]:
-    """Convert a whitelist value for a numeric column; None means it can never match."""
-    if isinstance(value, bool):
+def _parse_decimal(value: Any) -> Optional[Decimal]:
+    """Exact whitelist parse. None means the entry can never equal a numeric cell."""
+    if isinstance(value, bool) or value is None:
         return None
-    if isinstance(value, str):
-        if not _NUMBER_RE.match(value):
+    if isinstance(value, float):
+        if not math.isfinite(value):
             return None
-        value = int(value) if _INT_RE.match(value) else float(value)
-    if isinstance(value, int):
-        return value if abs(value) < _INT64_LIMIT else float(value)
-    if isinstance(value, float) and math.isfinite(value):
-        return value
-    return None
+    elif not isinstance(value, (int, Decimal, str)):
+        return None
+    if isinstance(value, str) and not _NUMBER_RE.match(value):
+        return None
+    try:
+        parsed = Decimal(str(value))
+    except (ValueError, OverflowError, InvalidOperation, TypeError):
+        return None
+    if not parsed.is_finite():
+        return None
+    return parsed
+
+
+def _exact_int(value: Any, low: int, high: int) -> Optional[int]:
+    parsed = _parse_decimal(value)
+    if parsed is None:
+        return None
+    exponent = parsed.as_tuple().exponent
+    if not isinstance(exponent, int):
+        return None
+    if exponent < 0:
+        digits = parsed.as_tuple().digits
+        frac = -exponent
+        # Trailing zeros (2.0) are integral; a real fraction (0.5) is not.
+        if frac >= len(digits):
+            if any(digits):
+                return None
+        elif any(digits[-frac:]):
+            return None
+    try:
+        integer = int(parsed)
+    except (ValueError, OverflowError, InvalidOperation, TypeError):
+        return None
+    if integer < low or integer > high:
+        return None
+    return integer
+
+
+def _decimal_param(value: Any, precision: int, scale: int) -> Optional[str]:
+    parsed = _parse_decimal(value)
+    if parsed is None or precision < 1 or scale < 0 or scale > precision:
+        return None
+    limit = Decimal(10) ** (precision - scale)
+    quantum = Decimal(10) ** -scale
+    try:
+        if abs(parsed) >= limit:
+            return None
+        with localcontext(_DECIMAL_CTX):
+            if parsed != parsed.quantize(quantum):
+                return None
+    except (ValueError, OverflowError, InvalidOperation, TypeError):
+        return None
+    return format(parsed, "f")
+
+
+def _float_param(value: Any, float_type: str) -> Optional[float]:
+    parsed = _parse_decimal(value)
+    if parsed is None:
+        return None
+    limit = _FLOAT32_MAX if float_type == "FLOAT" else _FLOAT64_MAX
+    try:
+        if abs(parsed) > limit:
+            return None
+        number = float(parsed)
+    except (ValueError, OverflowError, InvalidOperation, TypeError):
+        return None
+    if not math.isfinite(number):
+        return None
+    # Underflow would become 0 and falsely match a zero cell.
+    if number == 0.0 and parsed != 0:
+        return None
+    return number
+
+
+def _numeric_bindings(values: List[Any], col_type: str) -> Tuple[List[Any], Optional[str]]:
+    """Bind only values the column type can store exactly.
+
+    Integer and DECIMAL parameters are later wrapped in CAST(? AS <column type>)
+    so a sibling float cannot promote the IN-list to DOUBLE.
+    """
+    upper = col_type.upper().strip()
+    if upper in _INTEGER_BOUNDS:
+        low, high = _INTEGER_BOUNDS[upper]
+        bound = [item for item in (_exact_int(v, low, high) for v in values) if item is not None]
+        return bound, _INTEGER_CAST[upper]
+    match = _DECIMAL_TYPE_RE.match(upper)
+    base = upper.split("(", 1)[0].strip()
+    if match or base in {"DECIMAL", "NUMERIC"}:
+        if match:
+            precision, scale = int(match.group(2)), int(match.group(3))
+        else:
+            precision, scale = 18, 3
+        if not (1 <= precision <= 38 and 0 <= scale <= precision):
+            return [], None
+        cast = f"DECIMAL({precision},{scale})"
+        bound = [
+            item for item in (_decimal_param(v, precision, scale) for v in values) if item is not None
+        ]
+        return bound, cast
+    float_type = "FLOAT" if base in {"FLOAT", "REAL"} else "DOUBLE"
+    bound = [item for item in (_float_param(v, float_type) for v in values) if item is not None]
+    return bound, None
 
 
 def _boolean_param(value: Any) -> Optional[bool]:
@@ -288,17 +427,23 @@ class DataQualityAssertions:
         _, col_type = DataQualityAssertions._require_column(column, columns, table)
         allow_null = DataQualityAssertions._allow_null_flag(allow_null)
         family = _type_family(col_type)
+        cast_type = None
+        if family == "non_scalar":
+            raise ValueError(
+                f"in_set only supports scalar columns; got non-scalar column type {col_type}"
+            )
         if family == "numeric":
-            converted = [_numeric_param(v) for v in values]
+            bound, cast_type = _numeric_bindings(values, col_type)
             expr = col
         elif family == "boolean":
-            converted = [_boolean_param(v) for v in values]
+            bound = [v for v in (_boolean_param(v) for v in values) if v is not None]
             expr = col
         else:
-            converted = [_text_param(v) for v in values]
+            bound = [_text_param(v) for v in values]
             expr = f"CAST({col} AS VARCHAR)"
-        bound = [v for v in converted if v is not None]
-        predicate = DataQualityAssertions._in_set_predicate(col, expr, len(bound), allow_null)
+        predicate = DataQualityAssertions._in_set_predicate(
+            col, expr, len(bound), allow_null, cast_type
+        )
         return predicate, bound, allow_null, len(values)
 
     @staticmethod
@@ -325,10 +470,22 @@ class DataQualityAssertions:
         return col, pattern, DataQualityAssertions._allow_null_flag(allow_null)
 
     @staticmethod
-    def _in_set_predicate(col: str, expr: str, size: int, allow_null: bool) -> str:
+    def _in_set_predicate(
+        col: str,
+        expr: str,
+        size: int,
+        allow_null: bool,
+        cast_type: Optional[str] = None,
+    ) -> str:
         if size == 0:
+            # Nothing in the whitelist can match this column.
+            # allow_null=False: every row is unexpected (count(*)).
+            # allow_null=True: every non-null row is unexpected (count(col)).
             return f"{col} IS NOT NULL" if allow_null else "TRUE"
-        placeholders = ", ".join("?" for _ in range(size))
+        if cast_type:
+            placeholders = ", ".join(f"CAST(? AS {cast_type})" for _ in range(size))
+        else:
+            placeholders = ", ".join("?" for _ in range(size))
         if allow_null:
             return f"{col} IS NOT NULL AND {expr} NOT IN ({placeholders})"
         return f"{col} IS NULL OR {expr} NOT IN ({placeholders})"

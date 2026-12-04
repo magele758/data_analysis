@@ -596,3 +596,145 @@ def test_govern_js_keeps_regex_pattern_raw_and_isolates_rules():
     in_set_block = source[in_set_start:start]
     assert "required(" not in in_set_block
     assert "缺少允许值" not in in_set_block
+
+
+# ---------------- audit round 2: exact numeric binding ----------------
+
+
+def _post_quality(session_id, table, rules):
+    response = _rest_client().post("/api/v1/observability/assert", json={
+        "session_id": session_id, "table": table, "rules": rules,
+    })
+    return response
+
+
+def _mcp_report(session_id, table, rules):
+    is_error, text = _mcp_call({"session_id": session_id, "table": table, "rules": rules})
+    assert not is_error
+    body = json.loads(text)
+    assert body["status"] == "success"
+    return body["quality_report"], text
+
+
+def test_bigint_in_set_keeps_exact_integer_beside_float():
+    session_id = "p2c_audit_bigint_exact"
+    sess = SessionManager().get_or_create_session(session_id)
+    con = sess.get_duckdb_conn()
+    con.execute("CREATE OR REPLACE TABLE q_big (v BIGINT)")
+    con.execute(
+        "INSERT INTO q_big VALUES (?), (?)",
+        [9007199254740992, 9007199254740993],
+    )
+    rules = [{"type": "in_set", "column": "v", "values": [9007199254740992, 0.5]}]
+    response = _post_quality(session_id, "q_big", rules)
+    assert response.status_code == 200
+    row = response.json()["assertion_results"][0]
+    assert row["passed"] is False
+    assert row["unexpected_count"] == 1
+    report, text = _mcp_report(session_id, "q_big", rules)
+    mcp_row = report["assertion_results"][0]
+    assert mcp_row["passed"] is False
+    assert mcp_row["unexpected_count"] == 1
+    assert "9007199254740993" not in text
+
+
+def test_ubigint_and_decimal_in_set_do_not_collapse():
+    session_id = "p2c_audit_ubigint_decimal"
+    sess = SessionManager().get_or_create_session(session_id)
+    con = sess.get_duckdb_conn()
+    con.execute("CREATE OR REPLACE TABLE q_exact (u UBIGINT, d DECIMAL(20,4))")
+    con.execute(
+        "INSERT INTO q_exact VALUES (?, ?), (?, ?)",
+        [
+            18446744073709551614, "9007199254740992.0000",
+            18446744073709551615, "9007199254740993.0000",
+        ],
+    )
+    rules = [
+        {"type": "in_set", "column": "u", "values": [18446744073709551614, 0.5]},
+        {"type": "in_set", "column": "d", "values": [9007199254740992, 0.5]},
+    ]
+    response = _post_quality(session_id, "q_exact", rules)
+    assert response.status_code == 200
+    body = response.json()
+    assert [row["unexpected_count"] for row in body["assertion_results"]] == [1, 1]
+    assert [row["passed"] for row in body["assertion_results"]] == [False, False]
+    report, _text = _mcp_report(session_id, "q_exact", rules)
+    assert [row["unexpected_count"] for row in report["assertion_results"]] == [1, 1]
+    assert [row["passed"] for row in report["assertion_results"]] == [False, False]
+
+
+def test_oversized_integer_whitelist_does_not_abort_suite():
+    session_id = "p2c_audit_overflow_int"
+    sess = SessionManager().get_or_create_session(session_id)
+    con = sess.get_duckdb_conn()
+    con.execute("CREATE OR REPLACE TABLE q_int (i INTEGER)")
+    con.execute("INSERT INTO q_int VALUES (1), (2)")
+    rules = [
+        {"type": "in_set", "column": "i", "values": ["9" * 310]},
+        {"type": "row_count", "min_rows": 1, "max_rows": 10},
+    ]
+    response = _post_quality(session_id, "q_int", rules)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["assertion_results"][0]["passed"] is False
+    assert body["assertion_results"][0]["unexpected_count"] == 2
+    assert body["assertion_results"][1]["passed"] is True
+    assert body["assertion_results"][1]["assertion"] == "expect_table_row_count_to_be_between"
+    report, text = _mcp_report(session_id, "q_int", rules)
+    assert report["assertion_results"][1]["passed"] is True
+    assert "OverflowError" not in text
+    assert "9" * 310 not in text
+
+
+def test_non_scalar_in_set_fails_one_rule_without_conversion_error():
+    session_id = "p2c_audit_composite"
+    sess = SessionManager().get_or_create_session(session_id)
+    con = sess.get_duckdb_conn()
+    con.execute(
+        "CREATE OR REPLACE TABLE q_arr (a DECIMAL(10,2)[], b DECIMAL(10,2)[2])"
+    )
+    con.execute("INSERT INTO q_arr VALUES ([1.00], [1.00, 2.00])")
+    rules = [
+        {"type": "in_set", "column": "a", "values": [1]},
+        {"type": "in_set", "column": "b", "values": [1]},
+        {"type": "row_count", "min_rows": 1, "max_rows": 5},
+    ]
+    response = _post_quality(session_id, "q_arr", rules)
+    assert response.status_code == 200
+    body = response.json()
+    assert "ConversionException" not in response.text
+    list_row, array_row, count_row = body["assertion_results"]
+    assert list_row["passed"] is False
+    assert array_row["passed"] is False
+    assert list_row["message"] == (
+        "in_set only supports scalar columns; got non-scalar column type DECIMAL(10,2)[]"
+    )
+    assert array_row["message"] == (
+        "in_set only supports scalar columns; got non-scalar column type DECIMAL(10,2)[2]"
+    )
+    assert count_row["passed"] is True
+    report, text = _mcp_report(session_id, "q_arr", rules)
+    assert "ConversionException" not in text
+    assert report["assertion_results"][0]["passed"] is False
+    assert report["assertion_results"][1]["passed"] is False
+    assert report["assertion_results"][2]["passed"] is True
+
+
+def test_assert_data_quality_exception_path_writes_no_stdout(capsys, monkeypatch):
+    session_id = "p2c_audit_stdio"
+    table = _session_table(session_id, [(1, "gold", 1, "A1")])
+
+    def explode(_con, _table, _rules):
+        raise RuntimeError("should-not-leak-SECRET")
+
+    monkeypatch.setattr("app.mcp_server.DataQualityAssertions.run_suite", explode)
+    capsys.readouterr()
+    text = assert_data_quality(session_id, table, [
+        {"type": "row_count", "min_rows": 1, "max_rows": 1},
+    ])
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert json.loads(text) == {"status": "error", "message": "Quality assertion failed"}
+    assert "should-not-leak" not in text
+    assert "SECRET" not in text
