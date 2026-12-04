@@ -1,5 +1,7 @@
 from typing import Dict, Any, List, Optional
 import numpy as np
+from sklearn.linear_model import Ridge, RidgeCV
+from sklearn.preprocessing import StandardScaler
 import statsmodels.api as sm
 from statsmodels.stats.outliers_influence import variance_inflation_factor
 from statsmodels.stats.stattools import durbin_watson, jarque_bera
@@ -15,7 +17,8 @@ def run_spss_regression(
     dataset_name: str,
     dependent_var: str,
     independent_vars: List[str],
-    model_type: str = "ols"
+    model_type: str = "ols",
+    alpha: Optional[float] = None,
 ) -> Dict[str, Any]:
     mgr = SessionManager()
     sess = mgr.get_session(session_id)
@@ -38,9 +41,81 @@ def run_spss_regression(
 
     Y = df[dependent_var]
     X_raw = df[independent_vars]
+    kind = model_type.lower()
+    if kind == "ridge":
+        if alpha is not None and (not np.isfinite(alpha) or alpha <= 0):
+            raise ValueError("Ridge alpha must be finite and greater than 0.")
+        if len(df) < 2 or not independent_vars:
+            raise ValueError("Ridge regression requires at least 2 complete rows and 1 independent variable.")
+
+        features = X_raw.to_numpy(dtype=float)
+        target = Y.to_numpy(dtype=float)
+        scaler = StandardScaler()
+        scaled = scaler.fit_transform(features)
+        # A repeated floating-point value can leave a small residual after centering.
+        constant = features.min(axis=0) == features.max(axis=0)
+        scaled[:, constant] = 0.0
+        if alpha is None:
+            model = RidgeCV(alphas=np.logspace(-3, 3, 25))
+            model.fit(scaled, target)
+            chosen_alpha = float(model.alpha_)
+            alpha_selection = "ridge_cv"
+        else:
+            chosen_alpha = float(alpha)
+            model = Ridge(alpha=chosen_alpha)
+            model.fit(scaled, target)
+            alpha_selection = "fixed"
+
+        scaled_coefficients = np.where(constant, 0.0, model.coef_)
+        raw_coefficients = scaled_coefficients / scaler.scale_
+        intercept = float(model.intercept_ - scaler.mean_ @ raw_coefficients)
+        # Keep full coefficient precision so predictions can be reconstructed on the raw scale.
+        coefficients = [{"variable": "const", "unstandardized_B": intercept, "standardized_beta": None}]
+        coefficients.extend(
+            {"variable": var, "unstandardized_B": float(raw), "standardized_beta": float(beta)}
+            for var, raw, beta in zip(independent_vars, raw_coefficients, scaled_coefficients)
+        )
+        r2 = 1.0 if np.all(target == target[0]) else float(model.score(scaled, target))
+        rows_used = int(len(df))
+        caveats = [
+            "Predictors were standardized before fitting. The target remains in its original units.",
+            "L2 shrinkage biases coefficients. Coefficient inference is not provided (inference='not_provided').",
+            "R² measures fit on the training rows.",
+        ]
+        if constant.any():
+            constant_vars = ", ".join(var for var, is_constant in zip(independent_vars, constant) if is_constant)
+            caveats.append(f"Constant predictors were set to zero on both coefficient scales: {constant_vars}.")
+
+        return {
+            "model_type": "Ridge Regression",
+            "alpha": round(chosen_alpha, 6),
+            "alpha_selection": alpha_selection,
+            "r_squared": round(r2, 4),
+            "inference": "not_provided",
+            "sample_size": rows_used,
+            "coefficients": coefficients,
+            "formal_conclusion": (
+                f"Ridge regression fitted with standardized predictors: training R² = {r2:.4f}, "
+                f"alpha = {chosen_alpha:.6g} ({alpha_selection}). "
+                "Coefficient p-values and confidence intervals are not provided."
+            ),
+            "rows_used": rows_used,
+            "nulls_dropped": nulls_dropped,
+            "evidence": evidence(
+                operator="regression",
+                method="ridge",
+                sql=[sql],
+                rows_scanned=rows_scanned,
+                rows_used=rows_used,
+                nulls_dropped=nulls_dropped,
+                duration_ms=clock.ms(),
+                caveats=caveats,
+            ),
+        }
+
     X = sm.add_constant(X_raw)
 
-    if model_type.lower() == "ols":
+    if kind == "ols":
         model = sm.OLS(Y, X).fit()
         
         coefficients = []
@@ -97,7 +172,7 @@ def run_spss_regression(
             f"Durbin-Watson residual autocorrelation = {dw_stat:.3f} (~2 indicates no autocorrelation)."
         )
 
-        return {
+        result = {
             "model_type": "OLS Multilinear Regression",
             "r_squared": round(r2, 4),
             "adjusted_r_squared": round(adj_r2, 4),
@@ -128,8 +203,17 @@ def run_spss_regression(
                 caveats=["Coefficients come from statsmodels on the rows that survived dropna."],
             ),
         }
+        if any(vif["multicollinearity_warning"] for vif in vif_report):
+            result["suggested_next"] = {
+                "tool": "spss_regression",
+                "model_type": "ridge",
+                "dependent_var": dependent_var,
+                "independent_vars": list(independent_vars),
+                "reason": "VIF > 10 detected; consider Ridge regression to stabilize collinear coefficients.",
+            }
+        return result
 
-    elif model_type.lower() == "logistic":
+    elif kind == "logistic":
         logit_model = sm.Logit(Y, X).fit(disp=False)
         params = logit_model.params
         odds_ratios = np.exp(params)

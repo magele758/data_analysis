@@ -316,13 +316,17 @@ def api_spss_test(req: HypothesisTestRequest):
 
 @app.post("/api/v1/tools/spss_regression", response_model=AnalysisResponse)
 def api_spss_regression(req: RegressionRequest):
-    res = run_spss_regression(
-        session_id=req.session_id,
-        dataset_name=req.dataset_name,
-        dependent_var=req.dependent_var,
-        independent_vars=req.independent_vars,
-        model_type=req.model_type
-    )
+    try:
+        res = run_spss_regression(
+            session_id=req.session_id,
+            dataset_name=req.dataset_name,
+            dependent_var=req.dependent_var,
+            independent_vars=req.independent_vars,
+            model_type=req.model_type,
+            alpha=req.alpha,
+        )
+    except ValueError as exc:
+        raise _client_error(exc) from exc
     summary = NarrativeBuilder.generate_regression_narrative(res)
     return AnalysisResponse(
         status="success",

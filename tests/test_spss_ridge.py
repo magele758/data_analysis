@@ -1,0 +1,229 @@
+import asyncio
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn.linear_model import Ridge, RidgeCV
+from sklearn.preprocessing import StandardScaler
+
+from app.cluster.session_manager import SessionManager
+from app.nlg.narrative_builder import NarrativeBuilder
+from app.operators.spss.regression import run_spss_regression
+
+
+@pytest.fixture
+def regression_session():
+    manager = SessionManager()
+    session = manager.get_or_create_session()
+    try:
+        yield session
+    finally:
+        manager.drop_session(session.session_id)
+
+
+@pytest.fixture
+def ridge_sample(regression_session):
+    rng = np.random.default_rng(42)
+    x1 = rng.normal(-2, 3, 101)
+    x2 = rng.normal(350, 5, 101)
+    y = 5 + 2.5 * x1 - 1.2 * x2 + rng.normal(0, 0.3, 101)
+    y[-1] = np.nan
+    binary_y = rng.binomial(1, 1 / (1 + np.exp(-0.2 * x1)))
+    frame = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "fixed": 0.1, "binary_y": binary_y})
+    regression_session.get_duckdb_conn().register("ridge_data", frame)
+    params = {
+        "session_id": regression_session.session_id,
+        "dataset_name": "ridge_data",
+        "dependent_var": "y",
+        "independent_vars": ["x1", "x2", "fixed"],
+        "model_type": "ridge",
+    }
+    return params, frame.iloc[:-1]
+
+
+def without_timing(report):
+    return {**report, "evidence": {k: v for k, v in report["evidence"].items() if k != "duration_ms"}}
+
+
+def test_ridge_stabilizes_coefficients_when_ols_warns_about_collinearity(regression_session):
+    rng = np.random.default_rng(17)
+    x1 = rng.normal(size=600)
+    x2 = x1 + rng.normal(scale=0.002, size=600)
+    y = 4 + 1.7 * x1 + 2.1 * x2 + rng.normal(size=600)
+    frame = pd.DataFrame({"y": y, "x1": x1, "x2": x2})
+    params = {
+        "session_id": regression_session.session_id,
+        "dataset_name": "collinear_data",
+        "dependent_var": "y",
+        "independent_vars": ["x1", "x2"],
+    }
+    con = regression_session.get_duckdb_conn()
+    ols_coefficients = []
+    ridge_coefficients = []
+    for _ in range(12):
+        con.register("collinear_data", frame.iloc[rng.choice(len(frame), size=60, replace=False)])
+        ols = run_spss_regression(**params)
+        ridge = run_spss_regression(**params, model_type="ridge", alpha=1.0)
+        assert any(item["multicollinearity_warning"] for item in ols["multicollinearity_vif"])
+        assert ols["suggested_next"] == {
+            "tool": "spss_regression",
+            "model_type": "ridge",
+            "dependent_var": "y",
+            "independent_vars": ["x1", "x2"],
+            "reason": "VIF > 10 detected; consider Ridge regression to stabilize collinear coefficients.",
+        }
+        ols_coefficients.append([row["unstandardized_B"] for row in ols["coefficients"][1:]])
+        ridge_coefficients.append([row["unstandardized_B"] for row in ridge["coefficients"][1:]])
+
+    ols_variance = np.var(ols_coefficients, axis=0, ddof=1)
+    ridge_variance = np.var(ridge_coefficients, axis=0, ddof=1)
+    assert np.all(ridge_variance < 0.01 * ols_variance)
+
+
+@pytest.mark.parametrize("alpha, selection", [(1.23456789, "fixed"), (None, "ridge_cv")])
+def test_ridge_matches_reference_and_reconstructs_predictions(ridge_sample, alpha, selection):
+    params, frame = ridge_sample
+    features = frame[params["independent_vars"]].to_numpy()
+    target = frame["y"].to_numpy()
+    scaled = StandardScaler().fit_transform(features)
+    scaled[:, -1] = 0.0
+    reference = RidgeCV(alphas=np.logspace(-3, 3, 25)) if alpha is None else Ridge(alpha=alpha)
+    reference.fit(scaled, target)
+
+    report = run_spss_regression(**params, alpha=alpha)
+    repeated = run_spss_regression(**(params | {"model_type": "RIDGE"}), alpha=alpha)
+    assert without_timing(report) == without_timing(repeated)
+    assert report["model_type"] == "Ridge Regression"
+    assert report["alpha_selection"] == selection
+    assert report["alpha"] == round(float(reference.alpha_ if alpha is None else alpha), 6)
+    assert report["r_squared"] == round(reference.score(scaled, target), 4)
+    assert report["sample_size"] == report["rows_used"] == len(frame)
+    assert report["nulls_dropped"] == 1
+
+    intercept, *coefs = report["coefficients"]
+    assert intercept["variable"] == "const"
+    assert intercept["standardized_beta"] is None
+    assert [coef["variable"] for coef in coefs] == params["independent_vars"]
+    raw_coefs = np.array([coef["unstandardized_B"] for coef in coefs])
+    np.testing.assert_allclose(
+        intercept["unstandardized_B"] + features @ raw_coefs,
+        reference.predict(scaled), rtol=0, atol=1e-12,
+    )
+    np.testing.assert_allclose([coef["standardized_beta"] for coef in coefs], reference.coef_)
+    assert coefs[-1] == {"variable": "fixed", "unstandardized_B": 0.0, "standardized_beta": 0.0}
+    assert report["evidence"]["operator"] == "regression"
+    assert report["evidence"]["method"] == "ridge"
+    assert report["evidence"]["rows_scanned"] == len(frame) + 1
+    assert any("Constant predictors" in caveat and "fixed" in caveat for caveat in report["evidence"]["caveats"])
+
+    assert report["inference"] == "not_provided"
+    assert all(set(row) == {"variable", "unstandardized_B", "standardized_beta"} for row in report["coefficients"])
+    conclusion = report["formal_conclusion"]
+    assert all(text in conclusion for text in ["training R²", "alpha", "standardized", "p-values", "confidence intervals"])
+    assert "significant" not in conclusion.lower()
+    narrative = NarrativeBuilder.generate_regression_narrative(report)
+    assert all(text in narrative for text in ["训练 R²", "alpha", "L2", "偏置", "p 值", "置信区间"])
+    assert ("手动指定" if alpha is not None else "RidgeCV 自动选择") in narrative
+    assert "显著" not in narrative
+    assert NarrativeBuilder.generate_regression_narrative({**report, "model_type": ""}) == narrative
+
+
+@pytest.mark.parametrize("alpha", [None, 0.5])
+def test_ridge_handles_constant_target_and_predictor(regression_session, alpha):
+    con = regression_session.get_duckdb_conn()
+    con.execute("CREATE TABLE constants AS SELECT 0.1::DOUBLE AS y, 2.0::DOUBLE AS x FROM range(7)")
+    report = run_spss_regression(regression_session.session_id, "constants", "y", ["x"], "ridge", alpha)
+    assert report["r_squared"] == 1
+    assert report["coefficients"][0]["unstandardized_B"] == pytest.approx(0.1)
+    assert report["coefficients"][1] == {"variable": "x", "unstandardized_B": 0.0, "standardized_beta": 0.0}
+
+
+@pytest.mark.parametrize("alpha", [0, -0.5, np.inf, -np.inf, np.nan])
+def test_ridge_rejects_nonpositive_or_nonfinite_alpha(ridge_sample, alpha):
+    params, _ = ridge_sample
+    with pytest.raises(ValueError, match="finite and greater than 0"):
+        run_spss_regression(**params, alpha=alpha)
+
+
+def test_ridge_requires_predictors_and_two_complete_rows(ridge_sample, regression_session):
+    params, _ = ridge_sample
+    with pytest.raises(ValueError, match="at least 2 complete rows and 1 independent variable"):
+        run_spss_regression(**(params | {"independent_vars": []}))
+    regression_session.get_duckdb_conn().execute(
+        "CREATE TABLE incomplete AS SELECT * FROM ridge_data WHERE y IS NULL "
+        "UNION ALL SELECT * FROM (SELECT * FROM ridge_data WHERE y IS NOT NULL LIMIT 1)"
+    )
+    with pytest.raises(ValueError, match="at least 2 complete rows and 1 independent variable"):
+        run_spss_regression(**(params | {"dataset_name": "incomplete"}))
+
+
+def test_ridge_honors_regressor_and_cell_caps(ridge_sample, monkeypatch):
+    from app.operators.spss import regression
+
+    params, _ = ridge_sample
+    with pytest.raises(ValueError, match="超过 40 列"):
+        run_spss_regression(**(params | {"independent_vars": [f"x{i}" for i in range(41)]}))
+    assert regression._MAX_CELLS == 5_000_000
+    monkeypatch.setattr(regression, "_MAX_CELLS", 400)
+    with pytest.raises(ValueError, match="扫描单元格超过"):
+        run_spss_regression(**params)
+
+
+def test_rest_and_mcp_regression_contracts(ridge_sample, monkeypatch):
+    from fastapi.testclient import TestClient
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+    from app.config import settings
+    from app.main import app
+    from app.mcp_server import mcp
+
+    params, _ = ridge_sample
+    monkeypatch.setattr(settings, "API_KEYS", "test-key-12345")
+    path = "/api/v1/tools/spss_regression"
+    tool_name = "spss_regression_analysis"
+    ols = params | {"model_type": "ols", "independent_vars": ["x1", "x2"]}
+    logistic = params | {"model_type": "logistic", "dependent_var": "binary_y", "independent_vars": ["x1"]}
+    cases = {
+        "fixed": params | {"alpha": 1.25},
+        "ridge_cv": params,
+        "ols": ols,
+        "logistic": logistic,
+    }
+    with TestClient(app, headers={"X-API-Key": "test-key-12345"}) as http:
+        rest = {}
+        for name, payload in cases.items():
+            response = http.post(path, json=payload)
+            assert response.status_code == 200, response.text
+            rest[name] = response.json()
+        invalid = http.post(path, json=params | {"alpha": 0})
+        assert invalid.status_code == 422
+        assert invalid.json()["detail"][0]["loc"] == ["body", "alpha"]
+        missing_predictors = http.post(path, json=params | {"independent_vars": []})
+        assert missing_predictors.status_code == 400
+        assert "1 independent variable" in missing_predictors.json()["detail"]
+
+    assert rest["fixed"]["statistics"]["alpha"] == 1.25
+    assert rest["fixed"]["statistics"]["alpha_selection"] == "fixed"
+    assert rest["ridge_cv"]["statistics"]["alpha_selection"] == "ridge_cv"
+    assert "suggested_next" not in rest["ols"]["statistics"]
+    assert "f_p_value" in rest["ols"]["statistics"]
+    assert "多元线性回归模型诊断" in rest["ols"]["summary_text"]
+    assert "llr_p_value" in rest["logistic"]["statistics"]
+    assert "二元 Logistic 回归" in rest["logistic"]["summary_text"]
+
+    async def check_mcp():
+        async with Client(mcp) as client:
+            tool = next(tool for tool in await client.list_tools() if tool.name == tool_name)
+            assert "alpha" in tool.inputSchema["properties"]
+            assert "alpha" not in tool.inputSchema["required"]
+            for name, payload in cases.items():
+                response = await client.call_tool(tool_name, payload)
+                body = json.loads(response.content[0].text)
+                assert body["status"] == rest[name]["status"] == "success"
+                assert body["summary"] == rest[name]["summary_text"]
+                assert without_timing(body["model_report"]) == without_timing(rest[name]["statistics"])
+            with pytest.raises(ToolError, match="greater than 0"):
+                await client.call_tool(tool_name, params | {"alpha": 0})
+
+    asyncio.run(check_mcp())

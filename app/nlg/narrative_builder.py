@@ -115,9 +115,21 @@ class NarrativeBuilder:
 
     @classmethod
     def generate_regression_narrative(cls, reg_data: Dict[str, Any]) -> str:
+        model_type = str(reg_data.get("model_type") or "")
+        if "ridge" in model_type.lower() or reg_data.get("inference") == "not_provided":
+            r2 = reg_data.get("r_squared", 0.0)
+            alpha = reg_data.get("alpha")
+            alpha_text = f"{alpha:g}" if alpha is not None else "未记录"
+            selection = {"fixed": "手动指定", "ridge_cv": "RidgeCV 自动选择"}.get(
+                reg_data.get("alpha_selection"), "选取方式未记录"
+            )
+            return (
+                f"【岭回归】自变量标准化后拟合，训练 R²={r2:.4f}，alpha={alpha_text}（{selection}）。"
+                "L2 正则化使系数估计存在偏置，模型不提供系数 p 值或置信区间。"
+            )
+
         coefs = reg_data.get("coefficients", [])
         sig_vars = [c["variable"] for c in coefs if c.get("significant") and c["variable"] != "const"]
-        model_type = str(reg_data.get("model_type") or "")
         is_logistic = "logistic" in model_type.lower() or (
             "pseudo_r_squared" in reg_data and "r_squared" not in reg_data
         )

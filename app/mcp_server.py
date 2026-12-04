@@ -197,15 +197,23 @@ def variance_decomposition(
     res = run_variance_decomposition(session_id, dataset_name, metric, dimensions, filters)
     return json.dumps({"status": "success", "variance_decomposition": res}, ensure_ascii=False)
 
-@mcp.tool(name="spss_regression_analysis", description="Run OLS or Logistic regression with full diagnostic battery (R2, F-test, VIF, DW residual test).")
+@mcp.tool(
+    name="spss_regression_analysis",
+    description=(
+        "Run ols, logistic, or ridge regression. OLS reports F-test, VIF, and residual diagnostics. "
+        "Ridge standardizes predictors and uses a positive alpha or selects one via RidgeCV when omitted. "
+        "Ridge reports training R² and coefficients without coefficient p-values or confidence intervals."
+    ),
+)
 def spss_regression_analysis(
     session_id: str,
     dataset_name: str,
     dependent_var: str,
     independent_vars: List[str],
-    model_type: str = "ols"
+    model_type: str = "ols",
+    alpha: Optional[float] = None,
 ) -> str:
-    res = run_spss_regression(session_id, dataset_name, dependent_var, independent_vars, model_type)
+    res = run_spss_regression(session_id, dataset_name, dependent_var, independent_vars, model_type, alpha=alpha)
     summary = NarrativeBuilder.generate_regression_narrative(res)
     return json.dumps({
         "status": "success",

@@ -106,7 +106,10 @@ DATA_AGENT_MCP_TRANSPORT=streamable-http .venv/bin/python -m app.mcp_server
 * **入口**：MCP `variance_decomposition` 把算子字典原样放在 `variance_decomposition` 下，含 `evidence`。REST `POST /api/v1/tools/variance_decomposition` 把同一字典放进 `AnalysisResponse.statistics`。入参是 `session_id`、`dataset_name`、`metric`、`dimensions`、`filters`。
 
 ### 13. 多元回归与计量经济学诊断算子 (`spss_regression_analysis`)
-* **支持模型**：OLS 多元线性回归（$R^2$、F检验、系数表、VIF 多重共线性诊断、Durbin-Watson 残差自相关检验）、二元 Logistic 回归。自变量超过 40 列，或扫描单元格超过 500 万时，返回「请先聚合再回归」，不把明细拉进进程。
+* 支持 OLS 多元线性回归、二元 Logistic 回归和岭回归。OLS 保留 F 检验、系数表、VIF 和残差诊断，任一 VIF > 10 时，`suggested_next` 给出使用相同变量拟合 Ridge 的建议。自变量超过 40 列或扫描单元格超过 500 万时返回「请先聚合再回归」。
+* `model_type="ridge"` 使用至少一列自变量和两行完整样本。传入有限且大于零的 `alpha` 时，`alpha_selection="fixed"`。留空时，RidgeCV 在 0.001 至 1000 之间的 25 个对数间隔值中选择，`alpha_selection="ridge_cv"`。
+* Ridge 将自变量标准化，保留因变量原单位。用 `const` 截距和 `unstandardized_B` 可在原始特征上重建预测，`standardized_beta` 给出标准化自变量的系数，常数列两种系数均为零。报告中的 `r_squared` 是训练 R²。L2 收缩使系数存在偏置，系数不可作显著性推断。报告标记 `inference="not_provided"`，不返回系数 p 值或置信区间。
+* REST `POST /api/v1/tools/spss_regression` 的 `statistics` 与 MCP `spss_regression_analysis` 的 `model_report` 使用同一报告结构。分析页选择「岭回归 Ridge」后可填写 L2 正则化强度。
 
 ### 14. 自动化洞察挖掘算子 (`detect_automated_insights`)
 * **异常点 (Outliers)**：3-Sigma、IQR、孤立森林。REST：`POST /api/v1/insights/outliers`。

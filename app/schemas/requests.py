@@ -73,7 +73,11 @@ class RegressionRequest(BaseModel):
     dataset_name: str
     dependent_var: str
     independent_vars: List[str]
-    model_type: str = Field("ols", description="'ols' or 'logistic'")
+    model_type: str = Field("ols", description="'ols', 'logistic', or 'ridge'")
+    alpha: Optional[float] = Field(
+        None, gt=0, allow_inf_nan=False,
+        description="Positive L2 regularization strength for model_type='ridge'; omit to select via RidgeCV.",
+    )
 
 class OutliersRequest(BaseModel):
     session_id: str
