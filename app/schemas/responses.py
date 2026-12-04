@@ -58,6 +58,16 @@ class ToolEvidence(BaseModel):
     causal_claim: bool = False
 
 class AnalyticalToolResponse(BaseModel):
+    """Evidence v2 envelope shared by compare_metric / decompose_change / analyze_sensitivity.
+
+    decompose_change with method `ratio_dimension_midpoint` returns result = {mode, dimension, comparison,
+    members[], reconciliation}. members[] items: member, base/current_numerator, base/current_denominator,
+    base/current_rate (None when the member denominator is 0 in that period), base/current_share,
+    rate_effect, mix_effect, total_effect, status (retained|entered|exited). reconciliation: total_members,
+    zero_denominator_members_excluded, retained/entered/exited_members, total_rate_effect, total_mix_effect,
+    all/shown/omitted_contributions, shown/omitted_rate_effect, shown/omitted_mix_effect, reconciliation_error.
+    Effects are midpoint accounting allocations, not causal; do not add them across dimensions.
+    """
     status: str = 'success'
     summary: str
     result: Dict[str, Any]

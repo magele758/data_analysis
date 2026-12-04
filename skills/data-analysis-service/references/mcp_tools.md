@@ -58,7 +58,7 @@ Use `tools/list` to discover the schemas exposed by the running server.
 
 ## Typed analytical tools
 
-Added `compare_metric(request)`, `decompose_change(request)`, and `analyze_sensitivity(request)`. `request` is a structured object (not a JSON string); tool schemas expose MetricCompareRequest, DecompositionRequest and SensitivityRequest. They return `status, summary, result, evidence` objects, with evidence schema version 2.0. HTTP equivalents are POST `/api/v1/tools/<tool_name>` with the unwrapped request body. See [input examples, defaults, method limits and compatibility](analytical_contracts.md).
+Added `compare_metric(request)`, `decompose_change(request)`, and `analyze_sensitivity(request)`. `request` is a structured object (not a JSON string); tool schemas expose MetricCompareRequest, DecompositionRequest and SensitivityRequest. `decompose_change.mode` is one of `dimension | ratio | ratio_dimension | profit`; `ratio_dimension` requires a ratio metric plus `dimension` and returns `members[]` and `reconciliation` (midpoint rate effect + denominator-share mix effect; accounting, not causal; not additive across dimensions). They return `status, summary, result, evidence` objects, with evidence schema version 2.0. HTTP equivalents are POST `/api/v1/tools/<tool_name>` with the unwrapped request body. See [input examples, defaults, method limits and compatibility](analytical_contracts.md).
 
 订单核查新增 `investigate_orders`（REST POST `/api/v1/tools/investigate_orders`，MCP 参数 `request`）。基于共同时间/指标契约、完整订单映射，提供逐行金额与账式校验、同商品基期折扣围栏、大单规模检查、互斥分类贡献对账和保留参考集的 order_ids 明细下钻。输出 evidence v2；检查通过不代表业务已批准。详见技能 references/analytical_contracts.md 的订单核查契约。
 

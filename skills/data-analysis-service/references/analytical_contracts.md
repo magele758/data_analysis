@@ -5,7 +5,7 @@
 | MCP 工具 | REST POST | 用途 |
 |---|---|---|
 | compare_metric | /api/v1/tools/compare_metric | 指标比较和日历序列 |
-| decompose_change | /api/v1/tools/decompose_change | 维度、比例或利润变化分解 |
+| decompose_change | /api/v1/tools/decompose_change | 维度、比例、比例按维度（ratio_dimension）或利润变化分解 |
 | analyze_sensitivity | /api/v1/tools/analyze_sensitivity | 异常识别与排除前后重算 |
 
 REST 请求直接传对象；MCP 参数为 `{"request": 请求对象}`。三者共享请求契约和实现，输出均为 `status, summary, result, evidence`。REST 沿用服务认证；字段校验失败为422，数据/业务校验失败为400；MCP 返回工具错误。字段名称必须来自实际 schema。
@@ -59,6 +59,16 @@ curl -X POST http://127.0.0.1:8765/api/v1/tools/compare_metric \
 
 - `mode=dimension, dimension=region, top_k=50`：只允许 sum，输出成员贡献及全量/展示/遗漏贡献和对账误差；Top-K 不改变总量。
 - `mode=ratio`：只允许 ratio。令比率为 A/B，对 A 与 1/B 做对称中点分解：ΔA×平均(1/B)，平均A×Δ(1/B)。总分母为零时拒绝分解。它是账式分解，不是独立干预的因果效应。
+- `mode=ratio_dimension, dimension=region, top_k=50`：任意 ratio 指标按单一维度做精确闭合的中点拆解（组内率效应 + 分母份额结构效应）。要求 `metric.kind=ratio` 且提供 `dimension`，否则请求校验失败（REST 422）。复用共同的时间窗、filters、endorsement 护栏、`invalid_rows` 与证据 v2；聚合全部在 DuckDB 内完成，不拉全表。
+  - 公式（未舍入 DOUBLE）：成员 i 的两期分子 N、分母 D；总分母 D0/D1，整体率 R0=N0/D0、R1=N1/D1，中点整体率 R̄=(R0+R1)/2；份额 s=D_i/D，成员率 r=N_i/D_i。
+    - retained（两期分母均>0）：`rate_effect=(s0+s1)/2×(r1−r0)`，`mix_effect=(s1−s0)×((r0+r1)/2−R̄)`。
+    - entered（仅当期分母>0）：`base_rate=null`，`rate_effect=0`，`mix_effect=s1×(r1−R̄)`。
+    - exited（仅基期分母>0）：`current_rate=null`，`rate_effect=0`，`mix_effect=−s0×(r0−R̄)`。
+    - `total_effect=rate_effect+mix_effect`，且 `Σtotal_effect=R1−R0`（误差<1e-9，见 `reconciliation.reconciliation_error`）。
+  - 选用对称中点基准：与既有 ratio/profit 中点一致，路径无关（不依赖先变率还是先变份额）、精确闭合；结构项减去中点整体率 R̄ 使“高于平均的成员份额上升”为正、读数可解释，且因 ΣΔs=0，减去任意常数不改变总闭合。
+  - 口径与拒绝：任一有效行分母<0 拒绝（须非负量）；任一期总分母为 0/空拒绝；成员某期分母为0而分子非0拒绝（否则无法精确闭合）；两期分母均为0（分子必为0）的成员从活跃成员剔除并计入 `reconciliation.zero_denominator_members_excluded`；新进/退出成员率效应记0，贡献全部计入结构项。
+  - 输出：`result.members[]`（`member, base/current_numerator, base/current_denominator, base/current_rate, base/current_share, rate_effect, mix_effect, total_effect, status`），按 |total_effect| 降序、member NULLS FIRST，取前 `top_k`（1–500，上限2500行）；`reconciliation` 含 `total_members, zero_denominator_members_excluded, retained/entered/exited_members, total_rate_effect, total_mix_effect, all/shown/omitted_contributions, shown/omitted_rate_effect, shown/omitted_mix_effect, reconciliation_error`。Top-K 截断不改变总量：shown+omitted=all，`evidence.truncation` 标明是否截断。`evidence.method=ratio_dimension_midpoint`。
+  - 解释边界：这是会计分摊，不是因果证明；各维度分别拆解同一整体率变化，不同维度结果不可跨维度相加；不得写成“导致/根本原因”。
 - `mode=profit`：sum 指标须为利润；`mapping` 必须包含 `product, quantity, price, discount, sales, cost` 字段名，`order` 可选，`discount_scale` 为1或100。数量必须正，价格/成本非负，折扣为减免比例，成本为行总成本，利润约等于销售额减成本（容差0.01源单位）。采用共享层次中点利润桥，返回销量、商品结构、售价、折扣、单位成本及金额/账式残差；另给金额不一致订单排除后的复核桥。映射不成立时明确拒绝，不编造原因。
 
 ## 异常敏感性

@@ -190,7 +190,7 @@ DATA_AGENT_MCP_TRANSPORT=streamable-http .venv/bin/python -m app.mcp_server
 
 新增 REST `POST /api/v1/tools/compare_metric`、`/decompose_change`、`/analyze_sensitivity`，以及同名 MCP 工具。共同指标契约支持 sum、ratio（总分子/总分母）、distinct_count、closing_balance（窗口内每实体末次快照）；共同时间契约规定自然日历粒度、时区、左闭右开窗口、边界对齐、等桶数及调用方声明的完整性水位。严格模式不接受以最大日期代替完整性证据。
 
-分解提供 SUM 维度贡献、比例中点分解及共享利润桥；异常敏感性提供 MAD/IQR/Z-score、基期或合并参考集、分组阈值、按行/实体排除后重算。所有运算只读，由外部 Agent 编排。新工具和通用报告统一 evidence v2（参数、样本、口径、假设、警告、截断、SQL/指纹），其他旧算子保留兼容输出。旧报告仍为 SUM 模式，完整性未知，不能替代严格新契约。
+分解提供 SUM 维度贡献、比例中点分解、`mode=ratio_dimension` 及共享利润桥。`ratio_dimension` 支持任意 ratio 指标（须提供 `dimension`）按单一维度做精确闭合的对称中点拆解：成员组内率效应 `(s0+s1)/2×(r1−r0)` + 分母份额结构效应 `(s1−s0)×(成员平均率−中点整体率)`，Σ(率效应+结构效应)=整体率变化（误差<1e-9）；新进/退出成员率效应记0；要求分母非负、总分母及有分子的成员分母非零，双零成员剔除并计数；Top-K 保留 `omitted_*` 对账。结果为会计分摊而非因果证明，各维度分别拆解同一整体率变化，不可跨维度相加；异常敏感性提供 MAD/IQR/Z-score、基期或合并参考集、分组阈值、按行/实体排除后重算。所有运算只读，由外部 Agent 编排。新工具和通用报告统一 evidence v2（参数、样本、口径、假设、警告、截断、SQL/指纹），其他旧算子保留兼容输出。旧报告仍为 SUM 模式，完整性未知，不能替代严格新契约。
 
 完整请求示例、数学定义、空值/零分母/期末余额规则和 REST/MCP 差异见 [分析契约](../skills/data-analysis-service/references/analytical_contracts.md)。回归覆盖在 `tests/test_analytical_contracts.py`，包含真实 MCP 内存传输、REST 鉴权、接口一致性及数学边界。
 

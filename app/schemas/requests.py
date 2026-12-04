@@ -385,7 +385,7 @@ class MetricCompareRequest(BaseModel):
     invalid_rows: Literal['reject','exclude'] = 'reject'
 
 class DecompositionRequest(MetricCompareRequest):
-    mode: Literal['dimension','ratio','profit'] = 'dimension'
+    mode: Literal['dimension','ratio','ratio_dimension','profit'] = 'dimension'
     dimension: Optional[str] = None
     mapping: ReportFieldMapping = Field(default_factory=ReportFieldMapping)
     top_k: int = Field(50,ge=1,le=500)
@@ -396,6 +396,8 @@ class DecompositionRequest(MetricCompareRequest):
             raise ValueError('Dimension additive contributions require sum and dimension; distinct counts, ratios and balances cannot be summed across groups')
         if self.mode=='ratio' and self.metric.kind!='ratio':
             raise ValueError('Ratio decomposition requires ratio metric')
+        if self.mode=='ratio_dimension' and (self.metric.kind!='ratio' or not self.dimension):
+            raise ValueError('Ratio dimension decomposition requires ratio metric and dimension')
         if self.mode=='profit':
             if self.metric.kind!='sum' or any(not getattr(self.mapping,k) for k in ['product','quantity','price','discount','sales','cost']):
                 raise ValueError('Profit decomposition requires sum metric and complete product/quantity/price/discount/sales/cost mapping')
