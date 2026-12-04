@@ -175,7 +175,7 @@ DATA_AGENT_MCP_TRANSPORT=streamable-http .venv/bin/python -m app.mcp_server
 ## 八、 数据可观测性与质量断言层
 
 ### 24. 声明式数据质量断言算子 (`assert_data_quality`)
-* **作用**：单遍扫描运行声明式断言，输出健康分。`rules[].type` 只实现四种：`not_null`（`column`）、`unique`（`column`）、`between`（`column`、`min_val`、`max_val`）、`row_count`（`min_rows`、`max_rows`）。其他 type 记为 `unsupported_rule` 且该条失败，会计入健康分分母。
+* **作用**：单遍扫描运行声明式断言，输出健康分。`rules[].type` 实现六种：`not_null`（`column`）、`unique`（`column`）、`between`（`column`、`min_val`、`max_val`）、`row_count`（`min_rows`、`max_rows`）、`in_set`（`column`、最多 200 个标量的 `values`、`allow_null`）、`regex`（`column`、最长 500 字符的 DuckDB RE2 `pattern`、`allow_null`）。失败只返回 `unexpected_count` 与 `unexpected_percent`，不回传不合格样本。其他 type 记为 `unsupported_rule` 且该条失败，会计入健康分分母。非法 `in_set` / `regex` 只让该条失败，不拖垮同一次 suite。
 
 ### 25. Schema 漂移检测算子 (`detect_table_schema_drift`)
 * **作用**：自动比对字段增减与类型漂移，提供下游熔断保护。

@@ -64,6 +64,6 @@ HTTP 分析端点使用 `AnalysisResponse`：`summary_text`、`statistics`、`ch
 
 `POST /api/v1/transform/wide` 与 MCP `create_wide_table` 调用已有的 `Materializer.create_wide_table`。`reverse_sync` 接受 `chunk_size`。受众导出带 `exported_count` 和 `truncated`。DAG 同一阶段顺序执行，不是并发。
 
-质量规则只实现 `not_null`、`unique`、`between`、`row_count`。其余 type 记为失败的 `unsupported_rule`。
+质量规则实现 `not_null`、`unique`、`between`、`row_count`、`in_set`、`regex`，同一次请求单遍聚合。`in_set` 的 `values` 最多 200 项，`regex` 的 `pattern` 最长 500 字符（DuckDB RE2）。失败只返回计数和百分比，不回传不合格样本。其余 type 记为失败的 `unsupported_rule`。
 
 本体查询：MCP 是 `{status, data}`，`instances` 在 `data` 里。REST 直接返回引擎对象。动作的 `dry_run`：MCP 默认 true，REST 默认 false。

@@ -613,7 +613,7 @@ def send_operational_webhook_alert(
     res = WebhookPusher.send_alert(webhook_url, title, message, platform, extra_metrics)
     return json.dumps({"status": "success", "alert_result": res}, ensure_ascii=False)
 
-@mcp.tool(name="assert_data_quality", description="Run Great-Expectations style declarative data quality assertions suite (nulls, uniqueness, range, rows).")
+@mcp.tool(name="assert_data_quality", description="Run Great-Expectations style data quality assertions in one table scan. Supported rule types: not_null, unique, between, row_count, in_set (values list, max 200, allow_null), regex (DuckDB RE2 pattern, max 500 characters, allow_null). Failures return unexpected counts and percents only, never sample values.")
 def assert_data_quality(session_id: str, table: str, rules: List[Dict[str, Any]]) -> str:
     mgr = SessionManager()
     sess = mgr.get_session(session_id)

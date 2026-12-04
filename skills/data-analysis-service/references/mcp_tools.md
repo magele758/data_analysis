@@ -48,7 +48,7 @@ Use `tools/list` to discover the schemas exposed by the running server.
 | `reverse_sync_destination` | Reverse ETL | `session_id`, `source_table`, `dest_conn_str`, `dest_table_name`, `chunk_size` | `sync_result` (synced rows, status) |
 | `export_audience_cohort` | Reverse ETL | `session_id`, `source_table`, `filter_sql`, `format_type` | `audience` (`total_audience_count`, `exported_count`, `truncated`, data) |
 | `send_operational_webhook_alert` | Reverse ETL | `webhook_url`, `title`, `message`, `platform` (`feishu`, `dingtalk`, `slack`, `wecom`/`wechat`/`weixin`/`qywx`/`wxwork`/`wechat_work`), `extra_metrics` | `alert_result`. `FAILED` still includes `simulated_payload` |
-| `assert_data_quality` | Observability | `session_id`, `table`, `rules` | `quality_report` (health score, rules) |
+| `assert_data_quality` | Observability | `session_id`, `table`, `rules` (`not_null`, `unique`, `between`, `row_count`, `in_set` max 200 values, `regex` max 500 chars; one scan; counts only, no sample values) | `quality_report` (health score, per-rule counts) |
 | `detect_table_schema_drift` | Observability | `session_id`, `table`, `baseline_schema` | `drift_report` (add/remove/type changes) |
 
 ## General report tools

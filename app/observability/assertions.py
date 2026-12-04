@@ -4,6 +4,17 @@ import time
 
 from app.engine.sql_guard import safe_ident, safe_table_ref
 
+MAX_IN_SET_VALUES = 200
+MAX_REGEX_PATTERN_LEN = 500
+_SUPPORTED_RULES = "not_null, unique, between, row_count, in_set, regex"
+
+
+def _unexpected_percent(unexpected: int, total: int) -> float:
+    if total <= 0:
+        return 0.0
+    return round((unexpected / total * 100.0), 2)
+
+
 class DataQualityAssertions:
     @staticmethod
     def expect_column_values_to_not_be_null(
@@ -90,6 +101,123 @@ class DataQualityAssertions:
             "passed": passed
         }
 
+    @staticmethod
+    def expect_column_values_to_be_in_set(
+        con: duckdb.DuckDBPyConnection,
+        table: str,
+        column: str,
+        values: List[Any],
+        allow_null: bool = False
+    ) -> Dict[str, Any]:
+        table_sql = safe_table_ref(table)
+        col, bound, allow_null = DataQualityAssertions._prepare_in_set(column, values, allow_null)
+        total = con.execute(f"SELECT count(*) FROM {table_sql}").fetchone()[0]
+        predicate = DataQualityAssertions._in_set_predicate(col, len(bound), allow_null)
+        unexpected = con.execute(
+            f"SELECT count(*) FROM {table_sql} WHERE {predicate}",
+            bound
+        ).fetchone()[0]
+        return {
+            "assertion": "expect_column_values_to_be_in_set",
+            "column": column,
+            "allow_null": allow_null,
+            "allowed_value_count": len(bound),
+            "passed": unexpected == 0,
+            "total_records": total,
+            "unexpected_count": unexpected,
+            "unexpected_percent": _unexpected_percent(unexpected, total)
+        }
+
+    @staticmethod
+    def expect_column_values_to_match_regex(
+        con: duckdb.DuckDBPyConnection,
+        table: str,
+        column: str,
+        pattern: str,
+        allow_null: bool = False
+    ) -> Dict[str, Any]:
+        table_sql = safe_table_ref(table)
+        col, pattern, allow_null = DataQualityAssertions._prepare_regex(
+            con, column, pattern, allow_null
+        )
+        total = con.execute(f"SELECT count(*) FROM {table_sql}").fetchone()[0]
+        predicate = DataQualityAssertions._regex_predicate(col, allow_null)
+        unexpected = con.execute(
+            f"SELECT count(*) FROM {table_sql} WHERE {predicate}",
+            [pattern]
+        ).fetchone()[0]
+        return {
+            "assertion": "expect_column_values_to_match_regex",
+            "column": column,
+            "pattern": pattern,
+            "allow_null": allow_null,
+            "passed": unexpected == 0,
+            "total_records": total,
+            "unexpected_count": unexpected,
+            "unexpected_percent": _unexpected_percent(unexpected, total)
+        }
+
+    @staticmethod
+    def _allow_null_flag(allow_null: Any) -> bool:
+        return allow_null if isinstance(allow_null, bool) else False
+
+    @staticmethod
+    def _prepare_in_set(column: Any, values: Any, allow_null: Any):
+        if not isinstance(column, str) or column == "":
+            raise ValueError("in_set requires column")
+        col = safe_ident(column)
+        if not isinstance(values, list) or len(values) == 0:
+            raise ValueError("in_set values must be a non-empty list")
+        if len(values) > MAX_IN_SET_VALUES:
+            raise ValueError(f"in_set accepts at most {MAX_IN_SET_VALUES} values")
+        for value in values:
+            if isinstance(value, (list, dict, tuple, set)):
+                raise ValueError("in_set values must be scalars")
+        return col, list(values), DataQualityAssertions._allow_null_flag(allow_null)
+
+    @staticmethod
+    def _prepare_regex(con: duckdb.DuckDBPyConnection, column: Any, pattern: Any, allow_null: Any):
+        if not isinstance(column, str) or column == "":
+            raise ValueError("regex requires column")
+        col = safe_ident(column)
+        if not isinstance(pattern, str) or pattern == "":
+            raise ValueError("regex pattern must be a non-empty string")
+        if len(pattern) > MAX_REGEX_PATTERN_LEN:
+            raise ValueError(f"regex pattern exceeds {MAX_REGEX_PATTERN_LEN} characters")
+        try:
+            con.execute("SELECT regexp_matches('', ?)", [pattern]).fetchone()
+        except duckdb.Error as exc:
+            raise ValueError(f"Invalid regex pattern: {exc}") from exc
+        return col, pattern, DataQualityAssertions._allow_null_flag(allow_null)
+
+    @staticmethod
+    def _in_set_predicate(col: str, size: int, allow_null: bool) -> str:
+        placeholders = ", ".join("?" for _ in range(size))
+        if allow_null:
+            return f"{col} IS NOT NULL AND {col} NOT IN ({placeholders})"
+        return f"{col} IS NULL OR {col} NOT IN ({placeholders})"
+
+    @staticmethod
+    def _regex_predicate(col: str, allow_null: bool) -> str:
+        matched = f"regexp_matches(CAST({col} AS VARCHAR), ?)"
+        if allow_null:
+            return f"{col} IS NOT NULL AND NOT {matched}"
+        return f"{col} IS NULL OR NOT {matched}"
+
+    @staticmethod
+    def _invalid_rule(rule: Dict[str, Any], assertion: str, message: str) -> Dict[str, Any]:
+        result = {
+            "assertion": assertion,
+            "passed": False,
+            "message": message,
+        }
+        column = rule.get("column")
+        if isinstance(column, str) and column != "":
+            result["column"] = column
+        if isinstance(rule.get("allow_null"), bool):
+            result["allow_null"] = rule["allow_null"]
+        return result
+
     @classmethod
     def run_suite(
         cls,
@@ -131,6 +259,40 @@ class DataQualityAssertions:
             elif rtype == "row_count":
                 # uses _total_count
                 clause_map.append((idx, r, "row_count"))
+            elif rtype == "in_set":
+                try:
+                    col, bound, allow_null = cls._prepare_in_set(
+                        r.get("column"), r.get("values"), r.get("allow_null", False)
+                    )
+                except ValueError as exc:
+                    clause_map.append((idx, r, "invalid", cls._invalid_rule(
+                        r, "expect_column_values_to_be_in_set", str(exc)
+                    )))
+                    continue
+                predicate = cls._in_set_predicate(col, len(bound), allow_null)
+                agg_clauses.append(f'count(CASE WHEN {predicate} THEN 1 END) AS {alias}')
+                params.extend(bound)
+                clause_map.append((idx, r, "in_set", {
+                    "allow_null": allow_null,
+                    "allowed_value_count": len(bound),
+                }))
+            elif rtype == "regex":
+                try:
+                    col, pattern, allow_null = cls._prepare_regex(
+                        con, r.get("column"), r.get("pattern"), r.get("allow_null", False)
+                    )
+                except ValueError as exc:
+                    clause_map.append((idx, r, "invalid", cls._invalid_rule(
+                        r, "expect_column_values_to_match_regex", str(exc)
+                    )))
+                    continue
+                predicate = cls._regex_predicate(col, allow_null)
+                agg_clauses.append(f'count(CASE WHEN {predicate} THEN 1 END) AS {alias}')
+                params.append(pattern)
+                clause_map.append((idx, r, "regex", {
+                    "allow_null": allow_null,
+                    "pattern": pattern,
+                }))
             else:
                 clause_map.append((idx, r, "unsupported"))
 
@@ -143,10 +305,15 @@ class DataQualityAssertions:
         results = []
         passed_count = 0
 
-        for idx, r, rtype in clause_map:
+        for item in clause_map:
+            if item[2] == "invalid":
+                results.append(item[3])
+                continue
+            idx, r, rtype = item[0], item[1], item[2]
+            meta = item[3] if len(item) > 3 else {}
             alias = f"_metric_{idx}"
             val = metrics_dict.get(alias, 0)
-            
+
             if rtype == "not_null":
                 passed = (val == 0)
                 unexpected = val
@@ -181,6 +348,30 @@ class DataQualityAssertions:
                     "unexpected_count": val,
                     "unexpected_percent": round((val / total_rows * 100.0), 2) if total_rows > 0 else 0.0
                 })
+            elif rtype == "in_set":
+                passed = (val == 0)
+                results.append({
+                    "assertion": "expect_column_values_to_be_in_set",
+                    "column": r["column"],
+                    "allow_null": meta["allow_null"],
+                    "allowed_value_count": meta["allowed_value_count"],
+                    "passed": passed,
+                    "total_records": total_rows,
+                    "unexpected_count": val,
+                    "unexpected_percent": _unexpected_percent(val, total_rows)
+                })
+            elif rtype == "regex":
+                passed = (val == 0)
+                results.append({
+                    "assertion": "expect_column_values_to_match_regex",
+                    "column": r["column"],
+                    "pattern": meta["pattern"],
+                    "allow_null": meta["allow_null"],
+                    "passed": passed,
+                    "total_records": total_rows,
+                    "unexpected_count": val,
+                    "unexpected_percent": _unexpected_percent(val, total_rows)
+                })
             elif rtype == "row_count":
                 passed = (r["min_rows"] <= total_rows <= r["max_rows"])
                 results.append({
@@ -196,7 +387,7 @@ class DataQualityAssertions:
                     "assertion": "unsupported_rule",
                     "rule_type": r.get("type"),
                     "passed": False,
-                    "message": "Rule type is not implemented. Supported: not_null, unique, between, row_count.",
+                    "message": f"Rule type is not implemented. Supported: {_SUPPORTED_RULES}.",
                 })
 
             if passed:
