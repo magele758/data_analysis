@@ -109,7 +109,7 @@ DATA_AGENT_MCP_TRANSPORT=streamable-http .venv/bin/python -m app.mcp_server
 * **支持模型**：OLS 多元线性回归（$R^2$、F检验、系数表、VIF 多重共线性诊断、Durbin-Watson 残差自相关检验）、二元 Logistic 回归。自变量超过 40 列，或扫描单元格超过 500 万时，返回「请先聚合再回归」，不把明细拉进进程。
 
 ### 14. 自动化洞察挖掘算子 (`detect_automated_insights`)
-* **异常点 (Outliers)**：3-Sigma、IQR、MAD、孤立森林。REST：`POST /api/v1/insights/outliers`。`method=mad` 用修正 z 分数 `0.6745*|x-median|/MAD`，对重尾数据更稳；MAD=0（常数列或≥50% 取值相同）时返回 `evaluable=false`、`outlier_count=0` 并在 `evidence.caveats` 写明“MAD=0 / not evaluable / 不可评估”，不会当作“无异常”。
+* **异常点 (Outliers)**：3-Sigma、IQR、MAD、孤立森林。REST：`POST /api/v1/insights/outliers`。`method=mad` 用修正 z 分数 `0.6745*|x-median|/MAD`，对重尾数据更稳；**所有方法**（`z_score`/`iqr`/`mad`/`isolation_forest`）在列内全为非有限值（NaN/Inf）或无非空行时均返回 `evaluable=false`、`outlier_count=0`（过滤非有限值时 `evidence.caveats` 记录 `non_finite_dropped`）；另外 `mad` 在 MAD=0（常数列或≥50% 取值相同）时同样返回 `evaluable=false`、`outlier_count=0` 并在 `evidence.caveats` 写明“MAD=0 / not evaluable / 不可评估”，不会当作“无异常”。常规量级（|x|∈[1e-100,1e100]）直接计算，极端量级按精确 2 的幂缩放（无尾数舍入），输出严格 JSON（无 NaN/Inf）。
 * **趋势与拐点 (Trends)**：线性回归斜率显著性检验 + 滑动窗口斜率突变拐点识别。REST：`POST /api/v1/insights/trends`。
 * **支配度 (Dominance)**：基尼系数（Gini）与帕累托 80/20 集中度。REST：`POST /api/v1/insights/dominance`。
 * MCP 仍是一个 `detect_automated_insights`。三条 REST 用 `AnalysisResponse`：完整结果在 `statistics`，样本行在 `data_preview`（异常点、序列预览、头部贡献者）。

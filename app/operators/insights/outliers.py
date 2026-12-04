@@ -1,3 +1,4 @@
+import math
 from typing import Dict, Any, List, Optional
 import numpy as np
 from sklearn.ensemble import IsolationForest
@@ -88,12 +89,16 @@ def detect_outliers(
         if method_l == "mad":
             extra.update({"baseline_median": None, "baseline_mad": None})
     else:
-        scale = float(np.max(np.abs(finite_vals)))
+        max_abs = float(np.max(np.abs(finite_vals)))
         with np.errstate(all="ignore"):
-            if scale == 0.0:
-                s_vals = np.zeros_like(finite_vals)
+            if max_abs > 1e100 or 0.0 < max_abs < 1e-100:
+                # Exact canonical power of two: division only shifts the exponent (no mantissa
+                # rounding), so distinct values stay distinct and |s_vals| < 2 (overflow-safe).
+                scale = math.ldexp(1.0, max(math.frexp(max_abs)[1] - 1, -1022))
+                s_vals = finite_vals / scale
             else:
-                s_vals = finite_vals / scale  # all in [-1, 1]: no overflow in any later arithmetic
+                scale = 1.0  # ordinary magnitudes: untouched, identical to unscaled arithmetic
+                s_vals = finite_vals
             s_mean = float(np.mean(s_vals))
             s_std = float(np.std(s_vals))
             mean_v = _unscale(s_mean, scale)

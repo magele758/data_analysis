@@ -6,7 +6,7 @@ class InsightItem(BaseModel):
     title: str
     summary: str
     significance_score: float = 1.0
-    details: Dict[str, Any] = {}
+    details: Dict[str, Any] = {}  # outlier details: evaluable=false means not evaluable (all methods: no finite values; mad: MAD=0), never 'no anomalies'
 
 class StatSummary(BaseModel):
     test_name: Optional[str] = None

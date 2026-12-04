@@ -552,3 +552,132 @@ def test_analyze_js_has_not_evaluable_branch():
     from pathlib import Path
     src = (Path(__file__).resolve().parent.parent / "app/web/static/sections/analyze.js").read_text(encoding="utf-8")
     assert "evaluable === false" in src and "不可评估" in src
+
+
+def test_mad_extreme_two_cluster_keeps_mantissa_and_detects_spike():
+    a, b = -8.799999999999999e307, -8.799999999999998e307
+    assert a != b
+    sid = "p1a_r3_mad_clusters"
+    _session(sid).register_dataset("t", pa.table({"x": [a, a, b, b, 1.7e308]}))
+    res = detect_outliers(sid, "t", "x", method="mad")
+    assert res["evaluable"] is True
+    assert res["outlier_count"] == 1
+    assert [item["value"] for item in res["outliers"]] == [1.7e308]
+    assert res["baseline_mad"] is not None and res["baseline_mad"] > 0
+    json.dumps(res, allow_nan=False)
+    _assert_json_safe(res)
+
+
+def test_iqr_endpoints_not_misreported_for_ordinary_magnitudes():
+    sid = "p1a_r3_iqr_endpoints"
+    _session(sid).register_dataset("t", pa.table({"x": [1.0, 3.0, 3.0, 5.0]}))
+    res = detect_outliers(sid, "t", "x", method="iqr")
+    assert res["outlier_count"] == 0 and res["outliers"] == []
+    for method in ("z_score", "mad"):
+        assert detect_outliers(sid, "t", "x", method=method)["outlier_count"] == 0
+    # [1,3,3,5] -> q25=2.5, q75=3.5, fences [1.0, 5.0] exactly (endpoints 1 and 5 are inliers).
+    # Fence values below come from unscaled percentile arithmetic: q25=3, q75=5 -> [0.0, 8.0].
+    _session(sid).register_dataset("t2", pa.table({"x": [1.0, 3.0, 3.0, 5.0, 100.0]}))
+    res = detect_outliers(sid, "t2", "x", method="iqr")
+    assert res["outlier_count"] == 1
+    assert res["outliers"][0]["lower_bound"] == 0.0 and res["outliers"][0]["upper_bound"] == 8.0
+    json.dumps(res, allow_nan=False)
+
+
+def test_scaling_is_exact_power_of_two_and_json_safe_on_extremes():
+    sid = "p1a_r3_extremes"
+    _session(sid).register_dataset("t", pa.table({"x": [-1.7e308, -1.7e308, -1.7e308, 1.7e308]}))
+    for method in ("z_score", "iqr", "mad", "isolation_forest"):
+        res = detect_outliers(sid, "t", "x", method=method)
+        json.dumps(res, allow_nan=False)
+    # tiny magnitudes keep working (exact power-of-two scale up)
+    _session(sid).register_dataset("tiny", pa.table({"x": [1e-200, 1e-200, 1.1e-200, 1.2e-200, 1e-190]}))
+    res = detect_outliers(sid, "tiny", "x", method="mad")
+    assert res["evaluable"] is True and 1e-190 in {item["value"] for item in res["outliers"]}
+    json.dumps(res, allow_nan=False)
+
+
+def test_schema_holds_session_lock_from_describe_through_fetchall():
+    import threading
+    from app.cluster.session_manager import _SessionConn
+    from app.operators.business_report import _schema
+
+    class TrackingLock:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self.held = False
+
+        def __enter__(self):
+            self._lock.acquire()
+            self.held = True
+            return self
+
+        def __exit__(self, *exc):
+            self.held = False
+            self._lock.release()
+
+    sid = "p1a_r3_schema_lock"
+    sess = _session(sid)
+    sess.register_dataset("t", pa.table({"a": [1, 2], "b": [1.0, 2.0]}))
+    tracker = TrackingLock()
+    seen = []
+    orig_execute, orig_fetchall = _SessionConn.execute, _SessionConn.fetchall
+
+    def execute(self, sql, *args, **kwargs):
+        seen.append(("execute", sql, tracker.held))
+        return orig_execute(self, sql, *args, **kwargs)
+
+    def fetchall(self):
+        seen.append(("fetchall", None, tracker.held))
+        return orig_fetchall(self)
+
+    sess._lock = tracker
+    mp = pytest.MonkeyPatch()
+    mp.setattr(_SessionConn, "execute", execute)
+    mp.setattr(_SessionConn, "fetchall", fetchall)
+    try:
+        _, schema = _schema(sid, "t")
+    finally:
+        mp.undo()
+        sess._lock = tracker._lock
+    assert [r["column_name"] for r in schema] == ["a", "b"]
+    describe = [s for s in seen if s[1] and s[1].startswith("DESCRIBE")]
+    assert describe and all(held for _, _, held in seen), seen
+    assert any(kind == "fetchall" and held for kind, _, held in seen)
+    assert any("enable_external_access=false" in (s[1] or "") for s in seen)
+    assert "enable_external_access=true" in seen[-1][1]
+    assert not tracker.held
+
+
+def test_schema_concurrent_with_run_duckdb_sql_never_loses_result_set():
+    import threading
+    from app.operators.business_report import _schema
+    from app.operators.sandbox import run_duckdb_sql
+
+    sid = "p1a_r3_schema_concurrent"
+    n = 8
+    columns = {f"c_{i:03d}": [float(i)] * n for i in range(300)}
+    _session(sid).register_dataset("wide", pa.table(columns))
+    errors = []
+
+    def describe_loop():
+        try:
+            for _ in range(40):
+                _, schema = _schema(sid, "wide")
+                assert len(schema) == 300
+        except Exception as exc:  # noqa: BLE001
+            errors.append(repr(exc))
+
+    def select_loop():
+        try:
+            for _ in range(40):
+                run_duckdb_sql(sid, 'SELECT * FROM "wide"', limit=5, governed=True, endorsed_only=False, record_trail=False)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(repr(exc))
+
+    threads = [threading.Thread(target=describe_loop) for _ in range(2)] + [threading.Thread(target=select_loop) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert not errors, errors[:3]
