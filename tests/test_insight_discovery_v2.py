@@ -1058,3 +1058,68 @@ def test_discover_bare_registered_relation_rejected(tmp_path):
     con.register("r", con.read_csv(csv_file.as_posix()))
     with pytest.raises(ValueError, match="数据表不存在"):
         discover_report(sid, "r")
+
+
+def _discover(sid, name):
+    return client.post("/api/v1/reports/discover", json={"session_id": sid, "dataset_name": name})
+
+
+def _dated_base(con, name, start):
+    con.execute(f"CREATE TABLE {name} AS SELECT i::DOUBLE AS amount, DATE '{start}' AS order_date FROM range(1, 13) t(i)")
+
+
+def test_temp_view_shadowing_persistent_base_is_replayed_not_overridden():
+    sid = "p1a_native_shadow"
+    con = _session(sid).get_duckdb_conn()
+    _dated_base(con, "base", "2024-01-01")
+    con.execute("CREATE TEMP VIEW base AS SELECT amount, order_date + INTERVAL 2 MONTH AS order_date FROM memory.main.base")
+    con.execute("CREATE VIEW v_upper AS SELECT * FROM base")
+    resp = _discover(sid, "v_upper")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["periods"]["current_start"] == "2024-03-01"
+
+
+def test_qualified_persistent_ref_and_view_over_temp_view_replay_in_one_pass():
+    sid = "p1a_native_mixed"
+    con = _session(sid).get_duckdb_conn()
+    _dated_base(con, "base", "2024-01-01")
+    _dated_base(con, "tv_src", "2024-04-01")
+    con.execute("CREATE TEMP VIEW base AS SELECT amount, order_date + INTERVAL 2 MONTH AS order_date FROM memory.main.base")
+    con.execute("CREATE TEMP VIEW tv_dep AS SELECT * FROM tv_src")
+    con.execute("CREATE VIEW v_qual AS SELECT * FROM memory.main.base")
+    con.execute("CREATE VIEW v_over_tv AS SELECT * FROM tv_dep")
+    r = _discover(sid, "v_qual")
+    assert r.status_code == 200, r.text
+    assert r.json()["periods"]["current_start"] == "2024-01-01"
+    r = _discover(sid, "v_over_tv")
+    assert r.status_code == 200, r.text
+    assert r.json()["periods"]["current_start"] == "2024-04-01"
+
+
+def test_native_variant_hugeint_timetz_preserved_in_view_sandbox():
+    sid = "p1a_native_types"
+    con = _session(sid).get_duckdb_conn()
+    con.execute("CREATE TABLE nat(amount DOUBLE, order_date DATE, v VARIANT, h HUGEINT, tz TIME WITH TIME ZONE)")
+    con.execute("INSERT INTO nat SELECT i::DOUBLE, DATE '2024-01-01' + (i * 30)::INT, "
+                "CASE i % 3 WHEN 0 THEN NULL WHEN 1 THEN i::VARIANT ELSE 's'::VARIANT END, "
+                "i::HUGEINT * 1000000000000000000000, TIMETZ '10:00:00+02' FROM range(1, 13) t(i)")
+    con.execute("CREATE VIEW v_native AS SELECT * FROM nat")
+    resp = _discover(sid, "v_native")
+    assert resp.status_code == 200, resp.text
+    types = {c["column_name"]: c["column_type"] for c in resp.json()["columns"]}
+    assert (types["v"], types["h"], types["tz"]) == ("VARIANT", "HUGEINT", "TIME WITH TIME ZONE")
+    assert _ext_access(con) is True
+
+
+def test_malicious_temp_external_view_shadowing_persistent_base_rejects_upper_view(tmp_path):
+    csv_file = tmp_path / "shadow_base.csv"
+    csv_file.write_text("amount,order_date\n1,2024-01-01\n", encoding="utf-8")
+    sid = "p1a_native_malicious"
+    con = _session(sid).get_duckdb_conn()
+    _dated_base(con, "base", "2024-01-01")
+    con.execute(f"CREATE TEMP VIEW base AS SELECT * FROM read_csv_auto('{csv_file.as_posix()}')")
+    con.execute("CREATE VIEW v_upper AS SELECT * FROM base")
+    assert _discover(sid, "v_upper").status_code == 400
+    with pytest.raises(ValueError, match="数据表不存在"):
+        discover_report(sid, "v_upper")
+    assert _ext_access(con) is True

@@ -64,24 +64,87 @@ def _exec_view_sql(sb, vsql):
     sb.execute(vsql)
 
 
-def _replay_views(sb, items):
-    """Topologically replay views until fixpoint. Returns the items that could not be built:
-    CatalogException waits for the next round (nested views), any other duckdb.Error is final."""
-    pending, failed = list(items), []
+def _replay_views_mixed(sb, temp_items, persistent_items):
+    """Replay temp (first) and persistent views in one topological fixpoint. Items are (schema, name, sql).
+    Returns (failed_temp, failed_persistent). CatalogException waits for the next round; any other
+    duckdb.Error is final. A persistent view that textually mentions a still-pending temp view waits for it
+    (unless it uses memory.main.<name>), and a failed temp view drops the persistent object it would shadow,
+    so no upper view can silently bind to the persistent base."""
+    pending = [(True, *it) for it in temp_items] + [(False, *it) for it in persistent_items]
+    failed_t, failed_p, failed_temp_names = [], [], set()
     while pending:
-        waiting = []
+        pending_temp = {_ascii_lower(it[2]) for it in pending if it[0]}
+        waiting, progressed = [], False
         for item in pending:
+            is_temp, schema, name, vsql = item
+            low, vlow = _ascii_lower(name), _ascii_lower(vsql)
+            if not is_temp:
+                if schema == 'main' and low in failed_temp_names:
+                    failed_p.append(item)
+                    progressed = True
+                    continue
+                if any(nm in vlow and f'memory.main.{nm}' not in vlow for nm in pending_temp):
+                    waiting.append(item)
+                    continue
             try:
-                _exec_view_sql(sb, item[2])
+                _exec_view_sql(sb, vsql)
             except duckdb.CatalogException:
                 waiting.append(item)
+                continue
             except duckdb.Error:
-                failed.append(item)
-        if len(waiting) == len(pending):
-            failed.extend(waiting)
+                (failed_t if is_temp else failed_p).append(item)
+                if is_temp:
+                    pending_temp.discard(low)
+                    if schema == 'main':
+                        failed_temp_names.add(low)
+                        for kind in ('VIEW', 'TABLE'):
+                            try:
+                                sb.execute(f'DROP {kind} IF EXISTS memory.main.{quote(name)}')
+                            except duckdb.Error:
+                                pass
+            else:
+                if is_temp:
+                    pending_temp.discard(low)
+            progressed = True
+        if not progressed:
+            for item in waiting:
+                (failed_t if item[0] else failed_p).append(item)
             break
         pending = waiting
-    return failed
+    return failed_t, failed_p
+
+
+# Types Arrow mirrors lossily (HUGEINT->DECIMAL, TIMETZ->TIME) or cannot export (VARIANT, ...).
+_NATIVE_COPY_TYPES = ('VARIANT', 'TIME WITH TIME ZONE', 'TIMETZ', 'HUGEINT', 'UHUGEINT', 'BIT', 'INTERVAL',
+                      'UNION', 'BIGNUM', 'VARINT')
+
+
+def _mirror_table(sb, con, db, schema, tname, is_temp, tsql, n):
+    """Recreate one base table on the sandbox from its native DDL (types preserved), then copy the rows.
+    Persistent tables land in memory.<schema> (never temp.main); temp tables in temp.main."""
+    q_src = f'{quote(db)}.{quote(schema)}.{quote(tname)}'
+    q_dst = f'temp.{quote(schema)}.{quote(tname)}' if is_temp else f'memory.{quote(schema)}.{quote(tname)}'
+    if not is_temp and schema != 'main':
+        sb.execute(f'CREATE SCHEMA IF NOT EXISTS {quote(schema)}')
+    if not tsql or len(duckdb.extract_statements(tsql)) != 1 or not str(tsql).lstrip().upper().startswith('CREATE '):
+        raise ValueError(_MISSING)
+    sb.execute(tsql)
+    cols_info = con.execute(f'DESCRIBE {q_src}').fetchall()
+    tmp = f'__mirror_{n}'
+    if not any(k in str(c[1]).upper() for c in cols_info for k in _NATIVE_COPY_TYPES):
+        try:
+            arrow = ArrowUtils.fetch_table(con.execute(f'SELECT * FROM {q_src}'))
+            sb.register(tmp, arrow)
+            try:
+                sb.execute(f'INSERT INTO {q_dst} SELECT * FROM {quote(tmp)}')
+            finally:
+                sb.unregister(tmp)
+            return
+        except duckdb.Error:
+            sb.execute(f'DELETE FROM {q_dst}')  # fall back to the native row copy
+    rows = con.execute(f'SELECT * FROM {q_src}').fetchall()
+    if rows:
+        sb.executemany(f'INSERT INTO {q_dst} VALUES ({", ".join("?" for _ in cols_info)})', rows)
 
 
 def _build_view_sandbox(sess, con, target):
@@ -108,36 +171,26 @@ def _build_view_sandbox(sess, con, target):
         for schema in {v[0] for v in persistent if v[0] != 'main'}:
             sb.execute(f'CREATE SCHEMA IF NOT EXISTS {quote(schema)}')
 
-        tables = con.execute('SELECT database_name, schema_name, table_name, temporary FROM duckdb_tables() '
+        tables = con.execute('SELECT database_name, schema_name, table_name, temporary, sql FROM duckdb_tables() '
                              'WHERE NOT internal ORDER BY temporary ASC').fetchall()
-        temp_tables = {_ascii_lower(t[2]) for t in tables if t[3] and t[1] == 'main'}
         dataset_keys = {_ascii_lower(k) for k in sess.datasets}
-        for n, (db, schema, tname, is_temp) in enumerate(tables):
+        for n, (db, schema, tname, is_temp, tsql) in enumerate(tables):
             low = _ascii_lower(tname)
             if low not in all_sql and _ascii_lower(tname.replace('"', '""')) not in all_sql:
                 continue  # not referenced by any view: do not copy unrelated tables
             if not is_temp and db != cur_db:
                 continue
-            arrow = ArrowUtils.fetch_table(con.execute(f'SELECT * FROM {quote(db)}.{quote(schema)}.{quote(tname)}'))
-            shadowed = not is_temp and schema == 'main' and (low in temp_tables or low in dataset_keys)
-            if schema == 'main' and not shadowed:
-                sb.register(tname, arrow)
-                continue
-            if schema != 'main':
-                sb.execute(f'CREATE SCHEMA IF NOT EXISTS {quote(schema)}')
-            tmp = f'__mirror_{n}'
-            sb.register(tmp, arrow)
-            sb.execute(f'CREATE TABLE {quote(schema)}.{quote(tname)} AS SELECT * FROM {quote(tmp)}')
-            sb.unregister(tmp)
+            if is_temp and low in dataset_keys:
+                continue  # an Arrow dataset of the same name wins and is mirrored below
+            _mirror_table(sb, con, db, schema, tname, is_temp, tsql, n)
         for _, meta in sorted(((i, m) for i, m in enumerate(sess.datasets.values())),
                               key=lambda im: (getattr(im[1], 'loaded_at', 0.0), im[0])):
             sb.register(meta.name, meta.table)
 
-        failed_persistent = _replay_views(sb, persistent)
-        failed_temp = _replay_views(sb, temp)
+        failed_temp, failed_persistent = _replay_views_mixed(sb, temp, persistent)
         in_temp = any(v[0] == 'main' and _ascii_lower(v[1]) == target for v in temp)
         failed = failed_temp if in_temp else failed_persistent
-        if any(v[0] == 'main' and _ascii_lower(v[1]) == target for v in failed):
+        if any(v[1] == 'main' and _ascii_lower(v[2]) == target for v in failed):
             raise ValueError(_MISSING)  # never fall back from a failed temp view to a same-name persistent one
         built = {_ascii_lower(str(r[0])) for r in sb.execute(
             "SELECT view_name FROM duckdb_views() WHERE NOT internal AND schema_name = 'main'").fetchall()}
