@@ -225,11 +225,19 @@ def _historical_preview(df, time_col: str, limit: int = 15) -> List[Dict[str, An
 
 
 def _parse_datetimes(series):
-    """Parse each element on its own so mixed ISO dates and timestamps both resolve."""
+    """Parse to naive UTC datetime64 so mixed naive/Z/offset keys never raise or go NaT."""
+    dtype = series.dtype
+    if isinstance(dtype, pd.DatetimeTZDtype):
+        return series.dt.tz_convert("UTC").dt.tz_localize(None)
+    if pd.api.types.is_datetime64_any_dtype(dtype):
+        return series
     try:
-        return pd.to_datetime(series, errors="coerce", format="mixed")
+        parsed = pd.to_datetime(series, errors="coerce", format="mixed", utc=True)
     except (TypeError, ValueError):
-        return pd.to_datetime(series, errors="coerce")
+        parsed = pd.to_datetime(series, errors="coerce", utc=True)
+    if isinstance(parsed.dtype, pd.DatetimeTZDtype) or getattr(parsed.dt, "tz", None) is not None:
+        parsed = parsed.dt.tz_convert("UTC").dt.tz_localize(None)
+    return parsed
 
 
 def _calendar_spine(df, time_col: str, gap_policy: str = "zero"):
@@ -286,9 +294,12 @@ def _calendar_spine_full(df, time_col: str, gap_policy: str = "zero"):
         report["unparseable_time_rows"] = unparseable_time_rows
         return observed, observed, report
     frame = pd.DataFrame({"t": parsed, "v": observed}).dropna(subset=["t"])
+    # Merge identical instants (e.g. 2024-01-01 and 2024-01-01T00:00:00) before
+    # measuring steps, or zero-second deltas hide gaps.
+    frame = frame.groupby("t", as_index=False)["v"].sum().sort_values("t")
     if len(frame) < 3:
         return observed, observed, report
-    deltas = frame["t"].sort_values().diff().dt.total_seconds().dropna()
+    deltas = frame["t"].diff().dt.total_seconds().dropna()
     if deltas.empty:
         return observed, observed, report
     med = float(deltas.median())

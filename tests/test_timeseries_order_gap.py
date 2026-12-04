@@ -1,6 +1,7 @@
 """P2-a: ARIMA order search, calendar gap policy, weekly spine, and safe MAPE."""
 import json
 import warnings
+from collections import Counter
 
 import numpy as np
 import pandas as pd
@@ -958,19 +959,41 @@ def test_holdout_forecast_exception_keeps_converged_fit_status(con, monkeypatch)
     assert "converged=false" not in " ".join(result["evidence"]["caveats"])
 
 
+_BAD_KEY_ROWS = [(None, 9001.0), (None, 9002.0), ("bad", 9003.0), ("bad", 9004.0)]
+
+
 def _insert_bad_key_series(con, table):
     start = pd.Timestamp("2024-01-01")
     rows = [((start + pd.Timedelta(days=index)).date().isoformat(), float(index + 1)) for index in range(205)]
     _insert(con, table, rows)
-    con.execute(f"INSERT INTO {table} VALUES (NULL, 101), (NULL, 102), ('bad', 103), ('bad', 104)")
+    con.execute(
+        f"INSERT INTO {table} VALUES (NULL, 9001), (NULL, 9002), ('bad', 9003), ('bad', 9004)"
+    )
+
+
+def _expected_bad_key_pairs(null_label):
+    start = pd.Timestamp("2024-01-01")
+    good = [((start + pd.Timedelta(days=i)).strftime("%Y-%m-%d"), float(i + 1)) for i in range(205)]
+    bad = [(null_label if key is None else key, value) for key, value in _BAD_KEY_ROWS]
+    return Counter(good + bad)
+
+
+def _norm_time(value):
+    text = str(value)
+    return text[:10] if text[:4] == "2024" else text
 
 
 def _assert_full_bad_key_history(preview, chart_values):
-    assert len(preview) == 209
-    assert {101.0, 102.0, 103.0, 104.0} <= {row["value"] for row in preview}
-    historical = [row["val"] for row in chart_values if row["type"] == "Historical"]
-    assert len(historical) == 209
-    assert {101.0, 102.0, 103.0, 104.0} <= set(historical)
+    historical = [row for row in chart_values if row["type"] == "Historical"]
+    assert len(preview) == 209 and len(historical) == 209
+    for pairs in (
+        [(row["time"], row["value"]) for row in preview],
+        [(row["time"], row["val"]) for row in historical],
+    ):
+        normalized = Counter((_norm_time(t), v) for t, v in pairs)
+        null_labels = {t for t, v in normalized.elements() if v in (9001.0, 9002.0)}
+        assert len(null_labels) == 1
+        assert normalized == _expected_bad_key_pairs(null_labels.pop())
 
 
 @pytest.mark.anyio
@@ -1040,3 +1063,64 @@ def test_mixed_iso_date_and_timestamp_keys_parse_and_gap_policy_error_returns_40
     })
     assert response.status_code == 400, response.text
     assert "gap_policy=error" in response.json()["detail"]
+
+
+def _gap_payload(table):
+    return {
+        "session_id": SID,
+        "dataset_name": table,
+        "time_col": "day",
+        "value_col": "sales",
+        "horizon": 2,
+    }
+
+
+def _assert_gap_error_400_and_zero_ok(con, monkeypatch, table, frame_rows):
+    client = _rest_client(monkeypatch)
+    response = client.post("/api/v1/tools/timeseries", json={**_gap_payload(table), "gap_policy": "error"})
+    assert response.status_code == 400, response.text
+    assert "gap_policy=error" in response.json()["detail"]
+    response = client.post("/api/v1/tools/timeseries", json={**_gap_payload(table), "gap_policy": "zero"})
+    assert response.status_code == 200, response.text
+    calendar = response.json()["statistics"]["calendar"]
+    assert calendar["status"] == "ok" and calendar["step"] == "day"
+    assert calendar["missing_periods"] == 1
+
+
+def test_mixed_naive_and_z_timestamps_gap_policy_error_returns_400(con, monkeypatch):
+    rows = []
+    for day in range(1, 13):
+        if day == 5:
+            continue
+        key = "2024-01-10T00:00:00Z" if day == 10 else f"2024-01-{day:02d}"
+        rows.append((key, 20.0 + day))
+    _insert(con, "p2a_mixed_z", rows)
+    frame = pd.DataFrame({"day": [k for k, _ in rows], "val": [v for _, v in rows]})
+    _vals, report = _calendar_spine(frame, "day")
+    assert report["status"] == "ok" and report["missing_periods"] == 1
+    _assert_gap_error_400_and_zero_ok(con, monkeypatch, "p2a_mixed_z", rows)
+
+
+def test_duplicate_iso_instants_do_not_bypass_gap_policy_error(con, monkeypatch):
+    rows = []
+    for day in range(1, 13):
+        if day == 5:
+            continue
+        rows.append((f"2024-01-{day:02d}", 10.0))
+        rows.append((f"2024-01-{day:02d}T00:00:00", 5.0))
+    _insert(con, "p2a_dup_instants", rows)
+    frame = pd.DataFrame({"day": [k for k, _ in rows], "val": [v for _, v in rows]})
+    vals, report = _calendar_spine(frame, "day")
+    assert report["status"] == "ok" and report["step"] == "day" and report["missing_periods"] == 1
+    assert len(vals) == 12
+    assert set(vals.tolist()) == {0.0, 15.0}
+    _assert_gap_error_400_and_zero_ok(con, monkeypatch, "p2a_dup_instants", rows)
+
+
+def test_distinct_subday_instants_stay_irregular():
+    frame = pd.DataFrame({
+        "day": ["2024-01-01T09:00:00", "2024-01-01T15:00:00", "2024-01-02T09:00:00", "2024-01-02T15:00:00"],
+        "val": [1.0, 2.0, 3.0, 4.0],
+    })
+    _vals, report = _calendar_spine(frame, "day")
+    assert report["status"] == "irregular"
