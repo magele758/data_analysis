@@ -543,3 +543,108 @@ def test_constant_independent_column_does_not_break_fit(regression_session, mode
     res = run_spss_regression(**base, dependent_var="y", independent_vars=["x", "one"], model_type=model_type)
     assert res["rows_used"] == n
     assert {c["variable"] for c in res["coefficients"]} >= {"x", "one"}
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("model_type", ["ols", "ridge"])
+def test_count_and_select_survive_concurrent_register_on_main_connection(regression_session, model_type, persistent):
+    rng = np.random.default_rng(3)
+    n = 60
+    x1, x2 = rng.normal(size=n), rng.normal(size=n)
+    name = f"cursor_iso_{int(persistent)}"
+    base = _make_table(regression_session, name, y=2 * x1 - x2 + rng.normal(size=n), x1=x1, x2=x2)
+    session = SessionManager().get_session(base["session_id"])
+    real = session.get_duckdb_conn()
+    if persistent:  # cursor-visible table: exercises the independent-cursor path
+        real.execute(f"CREATE TABLE persisted AS SELECT * FROM {name}")
+        real.unregister(name)
+        base["dataset_name"] = "persisted"
+    interleaved = []
+
+    def interfere():
+        if interleaved:
+            return
+        interleaved.append(1)
+        real.register("late_table", pd.DataFrame({"v": [1.0]}))
+        real.execute("SELECT 1").fetchone()
+
+    class Result:
+        def __init__(self, inner, hook):
+            self.inner, self.hook = inner, hook
+
+        def fetchone(self):
+            if self.hook:
+                self.hook()
+            return self.inner.fetchone()
+
+        def df(self):
+            return self.inner.df()
+
+    class Handle:
+        def __init__(self, target):
+            self.target = target
+
+        def execute(self, sql, *args):
+            return Result(self.target.execute(sql, *args), interfere if "COUNT(*)" in sql else None)
+
+        def cursor(self):
+            return Handle(self.target.cursor())
+
+        def close(self):
+            self.target.close()
+
+    session.get_duckdb_conn = lambda: Handle(real)
+    res = run_spss_regression(**base, dependent_var="y", independent_vars=["x1", "x2"], model_type=model_type)
+    assert interleaved == [1]
+    assert res["rows_used"] == n
+    assert res["evidence"]["rows_scanned"] == n
+
+
+def _near_collinear_table(session, name, x2_fn):
+    x = np.tile([-1.0, -1.0, 1.0, 1.0], 20)
+    z = np.tile([-1.0, 1.0, -1.0, 1.0], 20)
+    rng = np.random.default_rng(5)
+    y = x + 0.5 * z + rng.normal(scale=0.1, size=x.size)
+    return _make_table(session, name, y=y, x=x, x2=x2_fn(x, z))
+
+
+def test_full_rank_near_collinearity_keeps_finite_vif(regression_session):
+    base = _near_collinear_table(regression_session, "near_collinear", lambda x, z: x + 1e-7 * z)
+    report = run_spss_regression(**base, dependent_var="y", independent_vars=["x", "x2"], model_type="ols")
+    json.dumps(report, allow_nan=False)
+    for row in report["multicollinearity_vif"]:
+        assert row["vif"] is not None and 1e13 < row["vif"] < 1e15
+        assert row["multicollinearity_warning"] is True
+        assert row.get("vif_infinite") is not True
+
+
+@pytest.mark.parametrize("x2_fn", [lambda x, z: 2 * x + 5, lambda x, z: x + 1e12])
+def test_exact_collinearity_still_reports_infinite_vif(regression_session, x2_fn):
+    base = _near_collinear_table(regression_session, f"exact_{id(x2_fn)}", x2_fn)
+    report = run_spss_regression(**base, dependent_var="y", independent_vars=["x", "x2"], model_type="ols")
+    rows = {row["variable"]: row for row in report["multicollinearity_vif"]}
+    assert rows["x2"]["vif"] is None
+    assert rows["x2"]["vif_infinite"] is True
+    assert rows["x2"]["multicollinearity_warning"] is True
+
+
+def test_ols_zero_residual_df_summary_does_not_fabricate_p_value(regression_session, http_client):
+    base = _make_table(regression_session, "zero_df", x=[0.0, 1.0], y=[1.0, 4.0])
+    payload = base | {"dependent_var": "y", "independent_vars": ["x"], "model_type": "ols"}
+    response = http_client.post("/api/v1/tools/spss_regression", json=payload)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["statistics"]["f_p_value"] is None
+    text = body["summary_text"]
+    for forbidden in ("1.0000e+00", "不显著", "显著有效"):
+        assert forbidden not in text
+    assert "F 检验 p 值不可计算" in text
+
+
+def test_logistic_missing_p_values_are_reported_as_not_computable():
+    text = NarrativeBuilder.generate_regression_narrative(
+        {"model_type": "logistic", "pseudo_r_squared": None, "llr_p_value": None, "coefficients": []}
+    )
+    assert "不可计算" in text
+    for forbidden in ("1.0000e+00", "0.0000", "不显著", "显著有效"):
+        assert forbidden not in text

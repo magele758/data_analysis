@@ -1,4 +1,5 @@
 from typing import Dict, Any, List, Optional
+import duckdb
 import numpy as np
 from sklearn.linear_model import Ridge, RidgeCV
 import statsmodels.api as sm
@@ -9,8 +10,9 @@ from app.engine.sql_guard import safe_columns, safe_table_ref
 
 _MAX_REGRESSORS = 40
 _MAX_CELLS = 5_000_000
+_SCAN_RETRIES = 5
 # 1 - R² at or below this is exact collinearity (VIF infinite), not a large finite VIF.
-_VIF_SINGULAR = 1e-12
+_VIF_SINGULAR = 1e-26
 # |origin + center| / scale above this is a large-offset original-scale cancellation risk.
 _OFFSET_RATIO = 1e6
 # Original-scale reconstruction must stay this close to the standardized-model prediction.
@@ -163,6 +165,11 @@ def _centered_vif_report(X_raw) -> List[Dict[str, Any]]:
 
     report: List[Dict[str, Any]] = []
     usable = np.flatnonzero(~constant)
+    # Squared machine-precision scale: a full-rank 1e-14 residual ratio stays finite.
+    singular_tol = max(
+        _VIF_SINGULAR,
+        (max(n_rows, int(usable.size) + 1) * np.finfo(float).eps * 16.0) ** 2,
+    )
     for j, name in enumerate(names):
         if constant[j]:
             report.append({
@@ -184,7 +191,7 @@ def _centered_vif_report(X_raw) -> List[Dict[str, Any]]:
                 centered = y - float(y.mean())
                 ss_tot = float(np.dot(centered, centered))
             one_minus_r2 = ss_res / ss_tot if ss_tot > 0.0 else 0.0
-        if not np.isfinite(one_minus_r2) or one_minus_r2 <= _VIF_SINGULAR:
+        if not np.isfinite(one_minus_r2) or one_minus_r2 <= singular_tol:
             report.append({
                 "variable": name,
                 "vif": None,
@@ -207,6 +214,50 @@ def _centered_vif_report(X_raw) -> List[Dict[str, Any]]:
                 "multicollinearity_warning": bool(vif_score > 10.0),
             })
     return report
+
+
+class _ResultCleared(Exception):
+    """A concurrent register/query on the shared connection cleared our open result."""
+
+
+def _scan_once(c, count_sql: str, sql: str, max_rows: int):
+    try:
+        row = c.execute(count_sql).fetchone()
+        if row is None:
+            raise _ResultCleared()
+        if int(row[0]) > max_rows:
+            raise ValueError(_CELL_CAP_MESSAGE)
+        return c.execute(sql).df()
+    except ValueError:
+        raise
+    except Exception as exc:
+        if isinstance(exc, _ResultCleared) or "No open result set" in str(exc):
+            raise _ResultCleared() from exc
+        raise
+
+
+def _scan_table(con, count_sql: str, sql: str, max_rows: int):
+    """COUNT(*) then bounded SELECT on an independent cursor.
+
+    A cursor is immune to register()/queries on the shared connection landing between
+    execute() and fetch. Datasets registered via con.register() are connection-local
+    temp views that a cursor cannot see; only then fall back to the shared connection
+    and retry if a concurrent call cleared the result set.
+    """
+    if hasattr(con, "cursor"):
+        cur = con.cursor()
+        try:
+            return _scan_once(cur, count_sql, sql, max_rows)
+        except duckdb.CatalogException:
+            pass
+        finally:
+            cur.close()
+    for attempt in range(_SCAN_RETRIES):
+        try:
+            return _scan_once(con, count_sql, sql, max_rows)
+        except _ResultCleared:
+            if attempt == _SCAN_RETRIES - 1:
+                raise
 
 
 def run_spss_regression(
@@ -236,11 +287,8 @@ def run_spss_regression(
     # materialize at most (_MAX_CELLS // width + 1) * width <= _MAX_CELLS + width cells.
     width = len(independent_vars) + 1
     max_rows = _MAX_CELLS // width
-    counted_rows = int(con.execute(f"SELECT COUNT(*) FROM {table_ref}").fetchone()[0])
-    if counted_rows > max_rows:
-        raise ValueError(_CELL_CAP_MESSAGE)
     sql = f"SELECT {cols_sql} FROM {table_ref} LIMIT {max_rows + 1}"
-    raw = con.execute(sql).df()
+    raw = _scan_table(con, f"SELECT COUNT(*) FROM {table_ref}", sql, max_rows)
     if len(raw) > max_rows:
         raise ValueError(_CELL_CAP_MESSAGE)
     # Use the fetched row count so rows_scanned == rows_used + nulls_dropped under concurrent writes.

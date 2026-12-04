@@ -1,3 +1,4 @@
+import math
 from typing import Dict, Any, List
 import jinja2
 
@@ -113,6 +114,13 @@ class NarrativeBuilder:
 
         return f"{verdict} {conclusion}"
 
+    @staticmethod
+    def _is_finite_number(value: Any) -> bool:
+        try:
+            return value is not None and not isinstance(value, bool) and math.isfinite(float(value))
+        except (TypeError, ValueError):
+            return False
+
     @classmethod
     def generate_regression_narrative(cls, reg_data: Dict[str, Any]) -> str:
         model_type = str(reg_data.get("model_type") or "")
@@ -143,27 +151,28 @@ class NarrativeBuilder:
         )
         if is_logistic:
             pseudo = reg_data.get("pseudo_r_squared")
-            pseudo = 0.0 if pseudo is None else pseudo
             llr_p = reg_data.get("llr_p_value")
-            llr_p = 1.0 if llr_p is None else llr_p
-            parts = [
-                f"【二元 Logistic 回归】Pseudo R²={pseudo:.4f}，似然比检验 p={llr_p:.4e} "
-                f"(模型{'显著有效' if llr_p < 0.05 else '不显著'})。"
-            ]
+            pseudo_text = f"{pseudo:.4f}" if cls._is_finite_number(pseudo) else "不可计算"
+            if cls._is_finite_number(llr_p):
+                llr_text = f"似然比检验 p={llr_p:.4e} (模型{'显著有效' if llr_p < 0.05 else '不显著'})。"
+            else:
+                llr_text = "似然比检验 p 值不可计算（自由度不足或无法评估），不作显著性判断。"
+            parts = [f"【二元 Logistic 回归】Pseudo R²={pseudo_text}，{llr_text}"]
             if sig_vars:
                 parts.append(f"其中显著自变量包含：{', '.join(sig_vars)}。")
             return " ".join(parts)
 
         r2 = reg_data.get("r_squared")
-        r2 = 0.0 if r2 is None else r2
         f_p = reg_data.get("f_p_value")
-        f_p = 1.0 if f_p is None else f_p
+        r2_text = f"{r2:.4f}" if cls._is_finite_number(r2) else "不可计算"
+        if cls._is_finite_number(f_p):
+            f_text = f"全局显著性 F 检验 p={f_p:.4e} (模型{'显著有效' if f_p < 0.05 else '不显著'})。"
+        else:
+            f_text = "全局显著性 F 检验 p 值不可计算（自由度不足或无法评估），不作显著性判断。"
         vifs = reg_data.get("multicollinearity_vif", [])
         vif_warns = [v["variable"] for v in vifs if v.get("multicollinearity_warning")]
 
-        parts = [
-            f"【多元线性回归模型诊断】模型拟合优度 R²={r2:.4f}，全局显著性 F 检验 p={f_p:.4e} (模型{'显著有效' if f_p<0.05 else '不显著'})。"
-        ]
+        parts = [f"【多元线性回归模型诊断】模型拟合优度 R²={r2_text}，{f_text}"]
         if sig_vars:
             parts.append(f"其中对因变量产生显著影响的核心自变量包含：{', '.join(sig_vars)}。")
         if vif_warns:
