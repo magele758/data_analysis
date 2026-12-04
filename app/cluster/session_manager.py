@@ -226,6 +226,10 @@ def _evict_session_aux_stores(
     if not isinstance(session_id, str) or not session_id or session_id == "_global":
         return
     mgr = manager if manager is not None else SessionManager._instance
+    exact_gen: Optional[int] = None
+    if mgr is not None:
+        with mgr._lock:
+            exact_gen = mgr._dirty_exact.get(session_id)
     exact_cleanups = []
     try:
         from app.copilot.analysis_trail import AnalysisTrailLedger
@@ -275,6 +279,13 @@ def _evict_session_aux_stores(
             pass
         removed = None
 
+    if mgr is not None and exact_gen is not None:
+        # Generation check: a late reclaim must not erase a dirty mark written by a
+        # newer drop of the same id.
+        with mgr._lock:
+            if session_id not in mgr._sessions and mgr._dirty_exact.get(session_id) == exact_gen:
+                mgr._dirty_exact.pop(session_id, None)
+
     stripped = session_id.strip()
     if not stripped or stripped == "_global":
         return
@@ -287,13 +298,19 @@ def _evict_session_aux_stores(
                     # O(1): _stripped_counts mirrors _sessions keyed by strip().
                     if mgr._stripped_counts.get(stripped, 0) <= 0:
                         removed = OntologyEngine._session_instances.pop(stripped, None)
+                        mgr._dirty_stripped.pop(stripped, None)
             elif not any(
                 isinstance(other, str) and other.strip() == stripped
                 for other in (active_session_ids or ())
             ):
                 removed = OntologyEngine._session_instances.pop(stripped, None)
     except Exception:
-        pass
+        # Ontology store unavailable: nothing to evict, but never leave the mark
+        # behind (get_or_create_session would otherwise retry forever).
+        if mgr is not None:
+            with mgr._lock:
+                if mgr._stripped_counts.get(stripped, 0) <= 0:
+                    mgr._dirty_stripped.pop(stripped, None)
     removed = None
 
 
@@ -310,6 +327,11 @@ class SessionManager:
                 cls._instance = super(SessionManager, cls).__new__(cls)
                 cls._instance._sessions: Dict[str, SessionContext] = {}
                 cls._instance._stripped_counts: Dict[str, int] = {}
+                # Dirty generations (guarded by _lock): ids whose aux stores still
+                # need eviction after the session was popped but not yet reclaimed.
+                cls._instance._evict_seq: int = 0
+                cls._instance._dirty_exact: Dict[str, int] = {}
+                cls._instance._dirty_stripped: Dict[str, int] = {}
                 start_thread = True
             inst = cls._instance
         if start_thread:
@@ -333,23 +355,50 @@ class SessionManager:
             else:
                 self._stripped_counts[s] = c
 
+    def _mark_dirty(self, sid: str) -> None:
+        """Flag ``sid`` aux stores as pending eviction. Caller must hold ``self._lock``."""
+        self._evict_seq += 1
+        seq = self._evict_seq
+        if sid and sid != "_global":
+            self._dirty_exact[sid] = seq
+        s = sid.strip()
+        if s and s != "_global" and self._stripped_counts.get(s, 0) <= 0:
+            self._dirty_stripped[s] = seq
+
+    def _is_dirty(self, sid: str, stripped: str) -> bool:
+        """Caller must hold ``self._lock``."""
+        return sid in self._dirty_exact or bool(
+            stripped and stripped in self._dirty_stripped
+            and self._stripped_counts.get(stripped, 0) <= 0
+        )
+
     def get_or_create_session(self, session_id: Optional[str] = None) -> SessionContext:
         sid = session_id or str(uuid.uuid4())
         _validate_session_id(sid)
+        stripped = sid.strip()
         with self._lock:
             existing = self._sessions.get(sid)
             if existing is not None:
                 existing.touch()
                 return existing
+            dirty = self._is_dirty(sid, stripped)
+        if dirty:
+            # A previous incarnation is still being reclaimed: purge its aux state
+            # before the new session can see it.
+            _evict_session_aux_stores(sid, manager=self)
         # Slow init (mkdtemp, duckdb.connect) runs outside the leaf lock.
         new_sess = SessionContext(sid)
-        with self._lock:
-            winner = self._sessions.get(sid)
-            if winner is None:
-                self._sessions[sid] = new_sess
-                self._track_add(sid)
-                return new_sess
-            winner.touch()
+        while True:
+            with self._lock:
+                winner = self._sessions.get(sid)
+                if winner is not None:
+                    winner.touch()
+                    break
+                if not self._is_dirty(sid, stripped):
+                    self._sessions[sid] = new_sess
+                    self._track_add(sid)
+                    return new_sess
+            _evict_session_aux_stores(sid, manager=self)
         new_sess.close()
         return winner
 
@@ -368,6 +417,7 @@ class SessionManager:
             sess = self._sessions.pop(session_id, None)
             if sess is not None:
                 self._track_remove(session_id)
+                self._mark_dirty(session_id)
         if sess is None:
             return False
         # SessionManager._lock is a pure leaf lock: released before close() and
@@ -399,6 +449,7 @@ class SessionManager:
             expired_sessions = [(sid, self._sessions.pop(sid)) for sid in expired_ids]
             for sid in expired_ids:
                 self._track_remove(sid)
+                self._mark_dirty(sid)
         for sid, sess in expired_sessions:
             try:
                 sess.close()

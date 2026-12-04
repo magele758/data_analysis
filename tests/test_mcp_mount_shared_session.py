@@ -688,7 +688,7 @@ def test_reclaim_waiting_on_ontology_lock_does_not_block_other_sessions(path, vi
     global_engine = OntologyEngine._session_instances.get("_global")
     holding, release_lock = threading.Event(), threading.Event()
     errors = []
-    holder = worker = None
+    holder = worker = recreator = None
     try:
         victim_ctx = manager.get_or_create_session(victim)
         ctx_c = manager.get_or_create_session(other_c)
@@ -739,8 +739,13 @@ def test_reclaim_waiting_on_ontology_lock_does_not_block_other_sessions(path, vi
                 t0 = time.perf_counter()
                 results["c"] = manager.get_session(other_c)
                 results["d"] = manager.get_or_create_session(other_d)
-                results["successor"] = manager.get_or_create_session(successor)
                 results["elapsed"] = time.perf_counter() - t0
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def recreate():
+            try:
+                results["successor"] = manager.get_or_create_session(successor)
             except BaseException as exc:  # pragma: no cover
                 errors.append(exc)
 
@@ -753,26 +758,36 @@ def test_reclaim_waiting_on_ontology_lock_does_not_block_other_sessions(path, vi
         assert results["d"].session_id == other_d
         assert results["elapsed"] < 1
         assert worker.is_alive()
-        new_ctx = results["successor"]
-        assert new_ctx is not victim_ctx
-        state = _fill_exact_aux(successor, "new_live")
+
+        # Same-stripped recreate must purge the stale ontology BEFORE it is published,
+        # so it waits for OntologyEngine._lock; unrelated sessions above never did.
+        recreator = threading.Thread(target=recreate)
+        recreator.start()
+        recreator.join(timeout=0.3)
+        assert recreator.is_alive() and "successor" not in results
+        assert manager.get_session(other_c) is ctx_c
 
         release_lock.set()
         holder.join(timeout=10)
         worker.join(timeout=10)
-        assert not worker.is_alive() and not errors
+        recreator.join(timeout=10)
+        assert not worker.is_alive() and not recreator.is_alive() and not errors
 
+        new_ctx = results["successor"]
+        assert new_ctx is not victim_ctx
+        state = _fill_exact_aux(successor, "new_live")
         assert manager.get_session(successor) is new_ctx
         _assert_exact_intact(successor, "new_live", state)
-        assert OntologyEngine._session_instances.get("sales") is engine
-        kept = engine.get_object_type("OldSale")
-        assert kept is not None and kept.description == "OldSale"
+        new_engine = _register_kept_ontology(successor, "NewLive")
+        assert new_engine is not engine
+        assert new_engine.get_object_type("OldSale") is None
+        assert OntologyEngine._session_instances.get("sales") is new_engine
         assert OntologyEngine._session_instances.get("_global") is global_engine
         if victim != successor:
             _assert_exact_gone(victim)
     finally:
         release_lock.set()
-        for t in (holder, worker):
+        for t in (holder, worker, recreator):
             if t is not None:
                 t.join(timeout=10)
         for sid in (victim, successor, other_c, other_d):
@@ -807,30 +822,125 @@ def test_aux_pop_runs_inside_manager_lock_critical_section(monkeypatch, path, si
         (SemanticMetricStore, "_session_instances"), (PipelineDAG, "_session_instances"),
         (OntologyEngine, "_session_instances"),
     ]
+    exact_targets, stripped_target = targets[:-1], targets[-1]
+    live_sales = None
+    live_state = None
     try:
+        if sid != "sales":
+            # Independent live sibling whose ORIGINAL Catalog must survive teardown.
+            live_sales = manager.get_or_create_session("sales")
+            live_state = _fill_exact_aux("sales", "live_sales")
         ctx = manager.get_or_create_session(sid)
-        _fill_exact_aux(sid, "spy")
-        _register_kept_ontology(sid, "Spied")
         for owner, attr in targets:
             monkeypatch.setattr(owner, attr, _PopSpyDict(getattr(owner, attr), manager, log))
+        # Written AFTER the swap: lands in the spy copies, never in the real singletons.
+        if sid != "sales":
+            spy_state = _fill_exact_aux(sid, "spy")
+            assert spy_state["catalog"] is not live_state["catalog"]
+        else:
+            _fill_exact_aux(sid, "spy")
+        _register_kept_ontology(sid, "Spied")
         if path == "drop":
             assert manager.drop_session(sid) is True
         else:
             ctx.last_accessed_at = time.time() - (settings.SESSION_TTL_SECONDS + 30)
             manager._cleanup_expired_sessions()
-        # 6 exact stores + OntologyEngine each popped once, always under _lock.
-        assert len(log) == 7, log
+        # 6 exact stores popped once; OntologyEngine too unless a live sibling shares it.
+        assert len(log) == (7 if live_sales is None else 6), log
         assert all(locked for _, locked in log), log
     finally:
         monkeypatch.undo()
         manager.drop_session(sid)
-        # Entries written before the spy swap live in the ORIGINAL singleton maps.
+        if live_sales is not None:
+            # Real singletons were never polluted: sid is absent, live 'sales' intact.
+            for owner, attr in exact_targets:
+                assert sid not in getattr(owner, attr), (owner, attr)
+            assert MetaRegistry._session_instances["sales"] is live_state["catalog"]
+            assert live_state["catalog"].get_table("live_sales") is not None
+            _assert_exact_intact("sales", "live_sales", live_state)
+            manager.drop_session("sales")
         for owner, attr in targets:
-            getattr(owner, attr).pop(sid, None)
-            getattr(owner, attr).pop(sid.strip(), None)
-        for owner, attr in targets:
-            original = getattr(owner, attr)
-            assert sid not in original and sid.strip() not in original, (owner, attr)
+            assert sid not in getattr(owner, attr), (owner, attr)
+        manager.drop_session("sales")
+
+
+def _rebuild_race(manager, path, sid, victim_ctx, release):
+    """Run reclaim of ``sid`` in a thread parked inside close()."""
+    import threading
+
+    entered, errors = threading.Event(), []
+    original = victim_ctx.close
+
+    def paused_close():
+        entered.set()
+        assert release.wait(timeout=10)
+        original()
+
+    victim_ctx.close = paused_close
+
+    def reclaim():
+        try:
+            if path == "drop":
+                assert manager.drop_session(sid) is True
+            else:
+                victim_ctx.last_accessed_at = time.time() - (settings.SESSION_TTL_SECONDS + 30)
+                manager._cleanup_expired_sessions()
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    worker = threading.Thread(target=reclaim)
+    worker.start()
+    assert entered.wait(timeout=10), "close() was never reached"
+    return worker, errors
+
+
+@pytest.mark.parametrize("path", ["drop", "ttl"])
+@pytest.mark.parametrize("old_sid,new_sid", [("sales", "sales"), (" sales ", "sales"), ("sales", " sales ")])
+def test_recreate_during_paused_close_does_not_inherit_old_aux_state(path, old_sid, new_sid):
+    import threading
+
+    from app.catalog.meta_registry import get_meta_registry
+    from app.ontology.ontology_engine import OntologyEngine, get_ontology_engine
+
+    manager = SessionManager()
+    release = threading.Event()
+    worker = None
+    try:
+        old_ctx = manager.get_or_create_session(old_sid)
+        _fill_exact_aux(old_sid, "old_data")
+        old_engine = _register_kept_ontology(old_sid, "OldOnto")
+        worker, errors = _rebuild_race(manager, path, old_sid, old_ctx, release)
+
+        new_ctx = manager.get_or_create_session(new_sid)
+        assert new_ctx is not old_ctx
+        # Fresh session sees none of the old incarnation's state.
+        catalog = get_meta_registry(new_sid)
+        assert catalog.get_table("old_data") is None
+        assert get_trail_ledger(new_sid).list_steps() == []
+        engine = get_ontology_engine(new_sid)
+        assert engine is not old_engine
+        assert engine.get_object_type("OldOnto") is None
+        state = _fill_exact_aux(new_sid, "new_data")
+        new_engine = _register_kept_ontology(new_sid, "NewOnto")
+
+        release.set()
+        worker.join(timeout=10)
+        assert not worker.is_alive() and not errors
+
+        # Late reclaim of the old incarnation must not touch the new one.
+        assert manager.get_session(new_sid) is new_ctx
+        _assert_exact_intact(new_sid, "new_data", state)
+        assert OntologyEngine._session_instances.get("sales") is new_engine
+        kept = new_engine.get_object_type("NewOnto")
+        assert kept is not None and kept.description == "NewOnto"
+        assert state["catalog"].get_table("new_data") is not None
+        assert old_sid != new_sid or state["catalog"].get_table("old_data") is None
+    finally:
+        release.set()
+        if worker is not None:
+            worker.join(timeout=10)
+        manager.drop_session(old_sid)
+        manager.drop_session(new_sid)
 
 
 @pytest.mark.parametrize("path", ["drop", "ttl"])
