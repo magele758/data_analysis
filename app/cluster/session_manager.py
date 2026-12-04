@@ -217,10 +217,10 @@ def _evict_session_aux_stores(
     that shared entry is removed only when no other live session strips to the
     same id. ``_global`` is never removed.
     Lock order is ``aux_lock -> SessionManager._lock``: callers must NOT hold
-    ``SessionManager._lock``. Each store's lock is taken first, then liveness is
-    re-checked under the leaf ``SessionManager._lock`` (nanosecond dict reads), so
-    a successor session created while we waited is never evicted and slow aux
-    locks never block unrelated sessions. When no manager is available,
+    ``SessionManager._lock``. Each store's lock is taken first, then the liveness
+    check AND ``mapping.pop`` run together inside the leaf ``SessionManager._lock``
+    (nanosecond dict ops), so a successor session registered while we waited is
+    never evicted and slow aux locks never block unrelated sessions. When no manager is available,
     ``active_session_ids`` (if given) is used for the liveness check.
     """
     if not isinstance(session_id, str) or not session_id or session_id == "_global":
@@ -260,7 +260,13 @@ def _evict_session_aux_stores(
     for lock, mapping in exact_cleanups:
         try:
             with lock:
-                if not _id_still_live(mgr, session_id, active_session_ids):
+                if mgr is not None:
+                    # Check + pop in one SessionManager._lock critical section so a
+                    # successor registered concurrently can never lose its aux state.
+                    with mgr._lock:
+                        if session_id not in mgr._sessions:
+                            mapping.pop(session_id, None)
+                elif active_session_ids is None or session_id not in set(active_session_ids):
                     mapping.pop(session_id, None)
         except Exception:
             pass
@@ -271,36 +277,17 @@ def _evict_session_aux_stores(
     try:
         from app.ontology.ontology_engine import OntologyEngine
         with OntologyEngine._lock:
-            if not _stripped_key_still_live(mgr, stripped, active_session_ids):
+            if mgr is not None:
+                with mgr._lock:
+                    if not any(isinstance(other, str) and other.strip() == stripped for other in mgr._sessions):
+                        OntologyEngine._session_instances.pop(stripped, None)
+            elif not any(
+                isinstance(other, str) and other.strip() == stripped
+                for other in (active_session_ids or ())
+            ):
                 OntologyEngine._session_instances.pop(stripped, None)
     except Exception:
         pass
-
-
-def _id_still_live(
-    mgr: Optional["SessionManager"],
-    session_id: str,
-    active_session_ids: Optional[Iterable[str]],
-) -> bool:
-    """Leaf-lock liveness check; caller holds an aux lock, never SessionManager._lock."""
-    if mgr is not None:
-        with mgr._lock:
-            return session_id in mgr._sessions
-    return active_session_ids is not None and session_id in set(active_session_ids)
-
-
-def _stripped_key_still_live(
-    mgr: Optional["SessionManager"],
-    stripped: str,
-    active_session_ids: Optional[Iterable[str]],
-) -> bool:
-    """True when any live session (including a re-created same id) strips to ``stripped``."""
-    if mgr is not None:
-        with mgr._lock:
-            ids = list(mgr._sessions)
-    else:
-        ids = list(active_session_ids or ())
-    return any(isinstance(other, str) and other.strip() == stripped for other in ids)
 
 
 class SessionManager:
@@ -310,22 +297,36 @@ class SessionManager:
     _lock = threading.Lock()
 
     def __new__(cls):
+        start_thread = False
         with cls._lock:
             if cls._instance is None:
                 cls._instance = super(SessionManager, cls).__new__(cls)
                 cls._instance._sessions: Dict[str, SessionContext] = {}
-                cls._instance._start_cleanup_thread()
-            return cls._instance
+                start_thread = True
+            inst = cls._instance
+        if start_thread:
+            # Thread.start() takes interpreter-level locks: never under cls._lock.
+            inst._start_cleanup_thread()
+        return inst
 
     def get_or_create_session(self, session_id: Optional[str] = None) -> SessionContext:
+        sid = session_id or str(uuid.uuid4())
+        _validate_session_id(sid)
         with self._lock:
-            sid = session_id or str(uuid.uuid4())
-            _validate_session_id(sid)
-            if sid not in self._sessions:
-                self._sessions[sid] = SessionContext(sid)
-            else:
-                self._sessions[sid].touch()
-            return self._sessions[sid]
+            existing = self._sessions.get(sid)
+            if existing is not None:
+                existing.touch()
+                return existing
+        # Slow init (mkdtemp, duckdb.connect) runs outside the leaf lock.
+        new_sess = SessionContext(sid)
+        with self._lock:
+            winner = self._sessions.get(sid)
+            if winner is None:
+                self._sessions[sid] = new_sess
+                return new_sess
+            winner.touch()
+        new_sess.close()
+        return winner
 
     def get_session(self, session_id: str) -> Optional[SessionContext]:
         if session_id is not None:

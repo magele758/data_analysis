@@ -777,3 +777,154 @@ def test_reclaim_waiting_on_ontology_lock_does_not_block_other_sessions(path, vi
                 t.join(timeout=10)
         for sid in (victim, successor, other_c, other_d):
             manager.drop_session(sid)
+
+
+class _PopSpyDict(dict):
+    """dict that records whether SessionManager._lock is held at pop() time."""
+
+    def __init__(self, data, manager, log):
+        super().__init__(data)
+        self._manager, self._log = manager, log
+
+    def pop(self, key, *args):
+        self._log.append((key, self._manager._lock.locked()))
+        return super().pop(key, *args)
+
+
+@pytest.mark.parametrize("path", ["drop", "ttl"])
+@pytest.mark.parametrize("sid", ["sales", " sales "])
+def test_aux_pop_runs_inside_manager_lock_critical_section(monkeypatch, path, sid):
+    from app.catalog.semantic_store import SemanticMetricStore
+    from app.ontology.ontology_engine import OntologyEngine
+    from app.transform.pipeline_dag import PipelineDAG
+    import app.catalog.lineage_tracker as lineage_mod
+
+    manager = SessionManager()
+    log = []
+    targets = [
+        (MetaRegistry, "_session_instances"), (AnalysisTrailLedger, "_session_instances"),
+        (ContextStudio, "_session_instances"), (lineage_mod, "_lineage_session_instances"),
+        (SemanticMetricStore, "_session_instances"), (PipelineDAG, "_session_instances"),
+        (OntologyEngine, "_session_instances"),
+    ]
+    try:
+        ctx = manager.get_or_create_session(sid)
+        _fill_exact_aux(sid, "spy")
+        _register_kept_ontology(sid, "Spied")
+        for owner, attr in targets:
+            monkeypatch.setattr(owner, attr, _PopSpyDict(getattr(owner, attr), manager, log))
+        if path == "drop":
+            assert manager.drop_session(sid) is True
+        else:
+            ctx.last_accessed_at = time.time() - (settings.SESSION_TTL_SECONDS + 30)
+            manager._cleanup_expired_sessions()
+        # 6 exact stores + OntologyEngine each popped once, always under _lock.
+        assert len(log) == 7, log
+        assert all(locked for _, locked in log), log
+    finally:
+        monkeypatch.undo()
+        manager.drop_session(sid)
+
+
+@pytest.fixture
+def slow_session_init(monkeypatch):
+    """Make SessionContext.__init__ pause for ids starting with 'slow'."""
+    import threading
+
+    from app.cluster import session_manager as sm
+
+    original = sm.SessionContext.__init__
+    state = {"entered": 0, "cv": threading.Condition(), "release": threading.Event(), "closed": []}
+
+    def slow_init(self, session_id):
+        if session_id.startswith("slow"):
+            with state["cv"]:
+                state["entered"] += 1
+                state["cv"].notify_all()
+            assert state["release"].wait(timeout=10)
+        original(self, session_id)
+
+    original_close = sm.SessionContext.close
+
+    def spy_close(self):
+        state["closed"].append(self)
+        original_close(self)
+
+    monkeypatch.setattr(sm.SessionContext, "__init__", slow_init)
+    monkeypatch.setattr(sm.SessionContext, "close", spy_close)
+    yield state
+    state["release"].set()
+
+
+def test_slow_session_init_does_not_block_unrelated_sessions(slow_session_init):
+    import threading
+
+    state = slow_session_init
+    manager = SessionManager()
+    other = manager.get_or_create_session("unrelated-fast")
+    results, errors = {}, []
+
+    def create():
+        try:
+            results["slow"] = manager.get_or_create_session("slow-one")
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    worker = threading.Thread(target=create)
+    try:
+        worker.start()
+        with state["cv"]:
+            assert state["cv"].wait_for(lambda: state["entered"] >= 1, timeout=10)
+        probe = {}
+
+        def probe_fn():
+            probe["get"] = manager.get_session("unrelated-fast")
+            probe["create"] = manager.get_or_create_session("unrelated-fast")
+            probe["list"] = manager.list_sessions()
+
+        prober = threading.Thread(target=probe_fn)
+        prober.start()
+        prober.join(timeout=2)
+        assert not prober.is_alive(), "SessionManager._lock held during SessionContext init"
+        assert probe["get"] is other and probe["create"] is other
+        assert not manager._lock.locked()
+        assert worker.is_alive()
+    finally:
+        state["release"].set()
+        worker.join(timeout=10)
+    assert not errors and results["slow"].session_id == "slow-one"
+    assert manager.get_session("slow-one") is results["slow"]
+    manager.drop_session("slow-one")
+    manager.drop_session("unrelated-fast")
+
+
+def test_concurrent_create_same_sid_keeps_single_instance_and_closes_loser(slow_session_init):
+    import threading
+
+    state = slow_session_init
+    manager = SessionManager()
+    results, errors = [], []
+
+    def create():
+        try:
+            results.append(manager.get_or_create_session("slow-dup"))
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=create) for _ in range(2)]
+    try:
+        for t in threads:
+            t.start()
+        with state["cv"]:
+            assert state["cv"].wait_for(lambda: state["entered"] >= 2, timeout=10)
+        state["release"].set()
+        for t in threads:
+            t.join(timeout=10)
+        assert not errors and len(results) == 2
+        assert results[0] is results[1]
+        winner = manager.get_session("slow-dup")
+        assert winner is results[0]
+        assert len(state["closed"]) == 1 and state["closed"][0] is not winner
+    finally:
+        state["release"].set()
+        manager.drop_session("slow-dup")
