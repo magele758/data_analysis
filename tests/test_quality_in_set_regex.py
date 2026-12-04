@@ -369,3 +369,230 @@ def test_rest_and_mcp_reports_match():
     assert rest["assertion_results"][5]["assertion"] == "unsupported_rule"
     _assert_no_samples(rest)
     _assert_no_samples(mcp_body)
+
+
+# ---------------- audit round 1 regressions ----------------
+
+import asyncio
+import logging
+from pathlib import Path
+
+import pytest
+from fastmcp import Client
+
+from app.mcp_server import mcp
+from app.schemas.responses import QualitySuiteResponse
+
+
+def _session_table(session_id, rows, table="q_audit"):
+    sess = SessionManager().get_or_create_session(session_id)
+    con = sess.get_duckdb_conn()
+    con.execute(
+        f"CREATE OR REPLACE TABLE {table} (id INTEGER, status VARCHAR, amount INTEGER, code VARCHAR)"
+    )
+    con.executemany(f"INSERT INTO {table} VALUES (?, ?, ?, ?)", rows)
+    return table
+
+
+def _rest_client():
+    keys = settings.api_key_list
+    return TestClient(app, headers={"X-API-Key": keys[0]} if keys else {})
+
+
+def _mcp_call(arguments):
+    async def run():
+        async with Client(mcp) as client:
+            result = await client.call_tool("assert_data_quality", arguments, raise_on_error=False)
+            return result.is_error, result.content[0].text
+    return asyncio.run(run())
+
+
+def test_varchar_column_numeric_in_set_never_crashes_or_leaks(caplog):
+    caplog.set_level(logging.DEBUG)
+    session_id = "p2c_audit_varchar_numeric"
+    table = _session_table(session_id, [
+        (1, "1", 1, "A1"),
+        (2, SECRET, 2, "A2"),
+        (3, "2", 3, "A3"),
+        (4, None, 4, "A4"),
+    ])
+    rules = [
+        {"type": "in_set", "column": "status", "values": [1, 2]},
+        {"type": "in_set", "column": "status", "values": [1, 2], "allow_null": True},
+        {"type": "row_count", "min_rows": 1, "max_rows": 10},
+    ]
+    response = _rest_client().post("/api/v1/observability/assert", json={
+        "session_id": session_id, "table": table, "rules": rules,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["assertion_results"][0]["unexpected_count"] == 2
+    assert body["assertion_results"][1]["unexpected_count"] == 1
+    assert body["assertion_results"][2]["passed"] is True
+    QualitySuiteResponse(**body)
+    assert SECRET not in response.text
+
+    is_error, text = _mcp_call({"session_id": session_id, "table": table, "rules": rules})
+    assert not is_error
+    mcp_body = json.loads(text)
+    assert mcp_body["status"] == "success"
+    assert SECRET not in text
+    assert mcp_body["quality_report"]["assertion_results"][2]["passed"] is True
+    assert SECRET not in caplog.text
+
+
+def test_numeric_column_in_set_is_type_safe():
+    con = duckdb.connect()
+    con.execute("CREATE TABLE n (v DOUBLE, i INTEGER, b BOOLEAN)")
+    con.execute("INSERT INTO n VALUES (1.0, 1, true), (2.5, 2, false), (NULL, NULL, NULL)")
+    res = _suite(con, [
+        {"type": "in_set", "column": "v", "values": [1, 2.5]},
+        {"type": "in_set", "column": "v", "values": ["1", "abc"], "allow_null": True},
+        {"type": "in_set", "column": "i", "values": ["abc"], "allow_null": True},
+        {"type": "in_set", "column": "i", "values": [1, 2.0], "allow_null": True},
+        {"type": "in_set", "column": "b", "values": [True, "false"], "allow_null": True},
+        {"type": "in_set", "column": "b", "values": ["maybe"], "allow_null": True},
+    ], table="n")
+    assert [r["unexpected_count"] for r in res["assertion_results"]] == [1, 1, 2, 0, 0, 2]
+    assert res["assertion_results"][2]["allowed_value_count"] == 1
+
+
+@pytest.mark.parametrize("allow_null", [False, True])
+def test_in_set_values_with_null_fail_single_rule(allow_null):
+    con = _con([(1, "gold", 1, "A1"), (2, "silver", 1, "A2")])
+    res = _suite(con, [
+        {"type": "in_set", "column": "status", "values": ["gold", None], "allow_null": allow_null},
+        {"type": "row_count", "min_rows": 1, "max_rows": 5},
+    ])
+    row = _rule(res, 0)
+    assert row["passed"] is False
+    assert "cannot contain null" in row["message"]
+    assert "allow_null" in row["message"]
+    assert _rule(res, 1)["passed"] is True
+    assert res["failed_assertions"] == 1
+    with pytest.raises(ValueError, match="cannot contain null"):
+        DataQualityAssertions.expect_column_values_to_be_in_set(
+            con, "items", "status", ["gold", None], allow_null
+        )
+
+
+def test_unknown_column_fails_only_that_rule():
+    con = _con([(1, "gold", 1, "A1")])
+    res = _suite(con, [
+        {"type": "in_set", "column": "nonexistent_col", "values": ["gold"]},
+        {"type": "regex", "column": "nonexistent_col", "pattern": "^A"},
+        {"type": "not_null", "column": "nonexistent_col"},
+        {"type": "unique", "column": "nonexistent_col"},
+        {"type": "between", "column": "nonexistent_col", "min_val": 0, "max_val": 1},
+        {"type": "row_count", "min_rows": 1, "max_rows": 5},
+        {"type": "not_null", "column": "id"},
+    ])
+    failed = res["assertion_results"][:5]
+    assert all(r["passed"] is False for r in failed)
+    assert all(
+        r["message"] == "Column 'nonexistent_col' does not exist in table 'items'" for r in failed
+    )
+    assert res["assertion_results"][5]["passed"] is True
+    assert res["assertion_results"][6]["passed"] is True
+    assert res["passed_assertions"] == 2
+    assert res["failed_assertions"] == 5
+    with pytest.raises(ValueError, match="does not exist"):
+        DataQualityAssertions.expect_column_values_to_match_regex(
+            con, "items", "nonexistent_col", "^A"
+        )
+
+
+def test_missing_table_and_scan_errors_are_sanitized():
+    con = _con([(1, SECRET, 1, "A1")])
+    with pytest.raises(ValueError, match="does not exist or is not accessible"):
+        _suite(con, [{"type": "row_count", "min_rows": 0, "max_rows": 5}], table="no_such")
+    # between on VARCHAR holding non-numeric text would raise a DuckDB conversion error
+    with pytest.raises(ValueError) as exc_info:
+        _suite(con, [{"type": "between", "column": "status", "min_val": 1, "max_val": 2}])
+    assert SECRET not in str(exc_info.value)
+    assert SECRET not in repr(exc_info.value.__cause__)
+
+
+def test_empty_rules_response_matches_schema():
+    session_id = "p2c_audit_empty_rules"
+    table = _session_table(session_id, [(1, "gold", 1, "A1")])
+    response = _rest_client().post("/api/v1/observability/assert", json={
+        "session_id": session_id, "table": table, "rules": [],
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["failed_assertions"] == 0
+    assert body["all_passed"] is True
+    assert body["scan_duration_ms"] == 0.0
+    QualitySuiteResponse(**body)
+    assert QualitySuiteResponse.model_fields.keys() >= {
+        "table_name", "total_assertions", "passed_assertions", "failed_assertions",
+        "data_health_score", "all_passed", "scan_duration_ms", "assertion_results",
+    }
+
+
+def test_rest_missing_table_is_client_error_without_leak():
+    session_id = "p2c_audit_missing_table"
+    _session_table(session_id, [(1, SECRET, 1, "A1")])
+    response = _rest_client().post("/api/v1/observability/assert", json={
+        "session_id": session_id, "table": "no_such_table",
+        "rules": [{"type": "row_count", "min_rows": 0, "max_rows": 5}],
+    })
+    assert response.status_code == 400
+    assert SECRET not in response.text
+
+
+def test_mcp_client_mixed_rules_bad_rule_and_errors():
+    session_id = "p2c_audit_mcp_mixed"
+    table = _session_table(session_id, [
+        (1, "gold", 5, "A1"),
+        (2, SECRET, 25, "nope"),
+        (3, None, 15, None),
+    ])
+    rules = [
+        {"type": "in_set", "column": "status", "values": ["gold", None]},
+        {"type": "in_set", "column": "nonexistent_col", "values": ["x"]},
+        {"type": "regex", "column": "code", "pattern": r"^A[0-9]$", "allow_null": True},
+        {"type": "between", "column": "amount", "min_val": 0, "max_val": 20},
+        {"type": "row_count", "min_rows": 1, "max_rows": 10},
+    ]
+    is_error, text = _mcp_call({"session_id": session_id, "table": table, "rules": rules})
+    assert not is_error
+    report = json.loads(text)["quality_report"]
+    QualitySuiteResponse(**report)
+    results = report["assertion_results"]
+    assert [r["passed"] for r in results] == [False, False, False, False, True]
+    assert "cannot contain null" in results[0]["message"]
+    assert "nonexistent_col" in results[1]["message"]
+    assert SECRET not in text
+
+    is_error, text = _mcp_call({
+        "session_id": session_id, "table": "no_such_table",
+        "rules": [{"type": "row_count", "min_rows": 0, "max_rows": 1}],
+    })
+    assert not is_error
+    assert json.loads(text)["status"] == "error"
+    assert SECRET not in text
+
+    is_error, text = _mcp_call({
+        "session_id": session_id, "table": table,
+        "rules": [{"type": "between", "column": "status", "min_val": 1, "max_val": 2}],
+    })
+    assert json.loads(text)["status"] == "error"
+    assert SECRET not in text
+
+    is_error, text = _mcp_call({"session_id": "missing_session_xyz", "table": table, "rules": rules})
+    assert json.loads(text)["status"] == "error"
+
+
+def test_govern_js_keeps_regex_pattern_raw_and_isolates_rules():
+    source = Path("app/web/static/sections/govern.js").read_text(encoding="utf-8")
+    start = source.index('if (rule.type === "regex") {', source.index("function ruleBody"))
+    block = source[start:source.index("throw new Error(nth", start)]
+    assert "required(" not in block
+    assert ".trim()" not in block.split("pattern:")[1].split("\n")[0]
+    assert "pattern: rule.pattern" in block
+    in_set_start = source.index('if (rule.type === "in_set") {', source.index("function ruleBody"))
+    in_set_block = source[in_set_start:start]
+    assert "required(" not in in_set_block
+    assert "缺少允许值" not in in_set_block

@@ -207,7 +207,7 @@ class QualitySuiteRequest(BaseModel):
             "Declarative quality rules evaluated in one table scan. "
             "Supported types: not_null (column), unique (column), "
             "between (column, min_val, max_val), row_count (min_rows, max_rows), "
-            "in_set (column, values list of at most 200 scalars, allow_null), "
+            "in_set (column, values list of 1-200 non-null scalars, allow_null; use allow_null instead of null in values), "
             "regex (column, pattern of at most 500 characters, allow_null). "
             "Failures return unexpected counts and percents only, never sample values."
         ),

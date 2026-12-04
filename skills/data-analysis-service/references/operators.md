@@ -33,7 +33,7 @@
 * `export_audience_cohort`: Export a segment to JSON/CSV. `total_audience_count` is the filtered total, `exported_count` is the page, and `truncated` records the limit.
 * `create_wide_table`: Join a fact table to dimension tables. The result includes `columns`.
 * `send_operational_webhook_alert`: Feishu post card, DingTalk markdown, Slack `text`, and WeCom markdown for `wecom`, `wechat`, `weixin`, `qywx`, `wxwork`, `wechat_work`. Failure is `FAILED` even when `simulated_payload` is present.
-* `assert_data_quality`: Great-Expectations style declarative assertions in one scan (`not_null`, `unique`, `between`, `row_count`, `in_set`, `regex`). `in_set` values are at most 200 scalars. `regex` patterns are at most 500 characters and use DuckDB RE2. Failures return counts and percents only, never sample values. Other types are `unsupported_rule` failures.
+* `assert_data_quality`: Great-Expectations style declarative assertions in one scan (`not_null`, `unique`, `between`, `row_count`, `in_set`, `regex`). `in_set` values are at most 200 scalars. `regex` patterns are at most 500 characters and use DuckDB RE2. `in_set` values must not contain `null` (use `allow_null`). Unknown columns fail only that rule. Failures return counts and percents only, never sample values. Other types are `unsupported_rule` failures.
 * `detect_table_schema_drift`: Compare table schema against registered baseline to detect added, removed, or altered columns.
 
 ## General business report

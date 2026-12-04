@@ -1,6 +1,7 @@
 import os
 from app.ontology.ontology_engine import get_ontology_engine
 import json
+import logging
 from typing import List, Optional, Dict, Any
 from fastmcp import FastMCP
 from app.cluster.session_manager import SessionManager
@@ -10,6 +11,8 @@ from app.catalog.meta_registry import TableAsset as _TA, ColumnMeta as _CM
 from app.config import settings
 from app.engine.sql_guard import safe_ident, safe_model_sql
 from app.logging_setup import configure_logging
+
+logger = logging.getLogger("app.mcp_server")
 
 # MCP 运行在 stdio transport，日志只能写文件或 stderr
 # configure_logging() 默认写 stdout 会污染协议流，这里先导入模块让后续代码能用 logger
@@ -613,14 +616,21 @@ def send_operational_webhook_alert(
     res = WebhookPusher.send_alert(webhook_url, title, message, platform, extra_metrics)
     return json.dumps({"status": "success", "alert_result": res}, ensure_ascii=False)
 
-@mcp.tool(name="assert_data_quality", description="Run Great-Expectations style data quality assertions in one table scan. Supported rule types: not_null, unique, between, row_count, in_set (values list, max 200, allow_null), regex (DuckDB RE2 pattern, max 500 characters, allow_null). Failures return unexpected counts and percents only, never sample values.")
+@mcp.tool(name="assert_data_quality", description="Run Great-Expectations style data quality assertions in one table scan. Supported rule types: not_null, unique, between, row_count, in_set (values list of 1-200 scalars, no null (use allow_null); unknown columns fail only that rule), regex (DuckDB RE2 pattern, max 500 characters, allow_null). Failures return unexpected counts and percents only, never sample values.")
 def assert_data_quality(session_id: str, table: str, rules: List[Dict[str, Any]]) -> str:
     mgr = SessionManager()
     sess = mgr.get_session(session_id)
     if not sess:
         return json.dumps({"status": "error", "message": f"Session '{session_id}' not found"})
     con = sess.get_duckdb_conn()
-    res = DataQualityAssertions.run_suite(con, table, rules)
+    try:
+        res = DataQualityAssertions.run_suite(con, table, rules)
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False)
+    except Exception as exc:
+        # Never echo raw exception text: it may carry table cell values.
+        logger.error("assert_data_quality failed: %s", type(exc).__name__)
+        return json.dumps({"status": "error", "message": "Quality assertion failed"})
     return json.dumps({"status": "success", "quality_report": res}, ensure_ascii=False)
 
 @mcp.tool(name="detect_table_schema_drift", description="Detect column additions, removals, and type alterations against baseline schema.")

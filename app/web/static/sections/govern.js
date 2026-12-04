@@ -481,14 +481,14 @@
         max_rows: parseCount(rule.max_rows, nth + "的 max_rows", true),
       };
     }
+    // in_set / regex: 空值与空 pattern 原样交给后端按单条规则失败隔离，不阻断同 suite 的兄弟规则。
     if (rule.type === "in_set") {
       var values = String(rule.values || "").split(/[,，]/).map(function (item) {
         return item.trim();
       }).filter(Boolean);
-      if (!values.length) throw new Error(nth + "缺少允许值");
       return {
         type: "in_set",
-        column: required(rule.column, nth + "缺少列名"),
+        column: String(rule.column == null ? "" : rule.column).trim(),
         values: values,
         allow_null: rule.allow_null === true,
       };
@@ -496,8 +496,8 @@
     if (rule.type === "regex") {
       return {
         type: "regex",
-        column: required(rule.column, nth + "缺少列名"),
-        pattern: required(rule.pattern, nth + "缺少正则"),
+        column: String(rule.column == null ? "" : rule.column).trim(),
+        pattern: rule.pattern == null ? "" : String(rule.pattern),
         allow_null: rule.allow_null === true,
       };
     }

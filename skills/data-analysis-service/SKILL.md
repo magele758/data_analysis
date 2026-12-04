@@ -63,7 +63,7 @@ the MCP client at `http://127.0.0.1:8001/mcp`. Set `DATA_AGENT_MCP_HOST`,
 * **Operational Webhooks**: Call `send_operational_webhook_alert`. `feishu` sends a post card, `dingtalk` sends markdown, and `slack` sends `{"text": ...}`. `wecom`, `wechat`, `weixin`, `qywx`, `wxwork`, and `wechat_work` send WeCom markdown. Other platforms send generic JSON. A failed send is `FAILED` and still includes `simulated_payload`.
 
 ### 7. Data Observability & Assertions
-* **Quality Assertions**: Invoke `assert_data_quality` for declarative single-pass validations (`not_null`, `unique`, `between`, `row_count`, `in_set`, `regex`). `in_set` takes a scalar `values` list of at most 200 and `allow_null`. `regex` takes a DuckDB RE2 `pattern` of at most 500 characters and `allow_null`. Failures return unexpected counts and percents only, never sample values.
+* **Quality Assertions**: Invoke `assert_data_quality` for declarative single-pass validations (`not_null`, `unique`, `between`, `row_count`, `in_set`, `regex`). `in_set` takes a scalar `values` list of at most 200 and `allow_null`. `regex` takes a DuckDB RE2 `pattern` of at most 500 characters and `allow_null`. `values` must not contain `null` (use `allow_null`). A rule naming an unknown column fails alone. Failures return unexpected counts and percents only, never sample values.
 * **Schema Drift**: Call `detect_table_schema_drift` to compare against baseline schema.
 
 ## Notes
