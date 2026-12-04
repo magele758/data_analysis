@@ -5,7 +5,7 @@
 
 ## 2. Profiling & Insights
 * `eda_profile`: Single-pass sufficient statistics (mean, std, P25, P50, P75, P95, P99, skewness, kurtosis, data quality score). Tables over 100,000 rows use `approx_count_distinct` and `approx_quantile`. Undefined skewness, kurtosis, and std stay null. When `quantile_method` is `quantile_cont`, p50 is `quantile_cont`.
-* `detect_automated_insights`: 3-Sigma/Isolation Forest anomaly detection, temporal slope change points, Gini coefficient & Pareto 80/20. REST exposes the same three operators at `POST /api/v1/insights/outliers`, `/trends`, and `/dominance`.
+* `detect_automated_insights`: 3-Sigma/IQR/MAD (robust modified z-score)/Isolation Forest anomaly detection (every method returns `evaluable=false` when the column has no non-null rows or only non-finite NaN/Inf values, with a `non_finite_dropped` caveat when values were filtered; `mad` also when MAD=0), temporal slope change points, Gini coefficient & Pareto 80/20. REST exposes the same three operators at `POST /api/v1/insights/outliers`, `/trends`, and `/dominance`.
 
 ## 3. OLAP & Root-Cause Attribution
 * `memory_olap_aggregation`: Slice & Dice, Rollup, Cube multi-dimensional aggregations in memory.
@@ -42,7 +42,7 @@ The `app.operators.business_report` orchestrator computes selected SUM metric ch
 
 ## Strict composable analysis
 
-`compare_metric`, `decompose_change`, `analyze_sensitivity` share typed metric/time contracts and evidence v2. Use them for reusable comparisons, additive/ratio/ratio_dimension/profit decomposition (`ratio_dimension`: any ratio metric split by one dimension into within-member rate effect + denominator-share mix effect, exact midpoint, non-negative denominators, accounting not causal, not additive across dimensions), and MAD/IQR/Z-score sensitivity. See [complete contracts and formulas](analytical_contracts.md); distinct counts and closing balances cannot use additive dimension decomposition. The profit implementation is shared with the general report.
+`compare_metric`, `decompose_change`, `analyze_sensitivity` share typed metric/time contracts and evidence v2. Use them for reusable comparisons, additive/ratio/ratio_dimension/profit decomposition (`ratio_dimension`: any ratio metric split by one dimension into within-member rate effect + denominator-share mix effect, exact midpoint, non-negative denominators, accounting not causal, not additive across dimensions), and MAD/IQR/Z-score sensitivity. See [complete contracts and formulas](analytical_contracts.md). `closing_balance` and `distinct_count` use `compare_metric` only and must not be sent to `decompose_change`. `ratio` may use `compare_metric` or `decompose_change` (`mode=ratio` or `mode=ratio_dimension`). Additive `sum` may use `decompose_change` (`mode=dimension`). Distinct counts and closing balances cannot use additive dimension decomposition. The profit implementation is shared with the general report.
 
 订单核查新增 `investigate_orders`（REST POST `/api/v1/tools/investigate_orders`，MCP 参数 `request`）。基于共同时间/指标契约、完整订单映射，提供逐行金额与账式校验、同商品基期折扣围栏、大单规模检查、互斥分类贡献对账和保留参考集的 order_ids 明细下钻。输出 evidence v2；检查通过不代表业务已批准。详见技能 references/analytical_contracts.md 的订单核查契约。
 

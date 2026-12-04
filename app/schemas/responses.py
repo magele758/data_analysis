@@ -1,12 +1,18 @@
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field
 
+OUTLIER_EVALUABLE_DOC = (
+    "Outlier endpoints (z_score/iqr/mad/isolation_forest) return evaluable=false when there are no non-null rows "
+    "or all values are non-finite (NaN/Inf; a non_finite_dropped caveat is recorded); outlier_count=0 then does NOT "
+    "mean the data is clean. method=mad also returns evaluable=false with baseline_median and baseline_mad=0 when MAD=0."
+)
+
 class InsightItem(BaseModel):
     type: str  # driver, outlier, trend, dominance, anomaly
     title: str
     summary: str
     significance_score: float = 1.0
-    details: Dict[str, Any] = {}
+    details: Dict[str, Any] = Field(default_factory=dict, description=OUTLIER_EVALUABLE_DOC)
 
 class StatSummary(BaseModel):
     test_name: Optional[str] = None
@@ -20,7 +26,7 @@ class AnalysisResponse(BaseModel):
     session_id: Optional[str] = None
     summary_text: str = Field(..., description="HTTP narrative from NarrativeBuilder. MCP tools expose the same text as summary.")
     insights: List[InsightItem] = Field(default_factory=list)
-    statistics: Optional[Dict[str, Any]] = None
+    statistics: Optional[Dict[str, Any]] = Field(None, description=OUTLIER_EVALUABLE_DOC)
     data_preview: Optional[List[Dict[str, Any]]] = None
     chart_spec: Optional[Dict[str, Any]] = Field(None, description="Vega-Lite v5 ($schema) or ECharts option. Driver waterfall, forecast, funnel, retention heatmap, and user-flow sankey attach one.")
     metadata: Dict[str, Any] = Field(default_factory=dict)
@@ -128,3 +134,31 @@ class OntologyCommitmentResponse(BaseModel):
     violations: List[Dict[str, Any]] = Field(default_factory=list)
     checked_objects: List[str] = Field(default_factory=list)
     checked_links: List[str] = Field(default_factory=list)
+
+
+class InsightDiscoverResponse(BaseModel):
+    """OpenAPI body for POST /api/v1/insights/discover. Nested operator payloads stay open dicts."""
+    dataset_name: str
+    intent: Optional[str] = None
+    actions_run: List[str]
+    total_insights: int
+    insights: List[Dict[str, Any]]
+    insight_graph: Dict[str, Any]
+    narrative: Dict[str, Any]
+    next_actions: List[Dict[str, Any]]
+    caveats: List[Dict[str, Any]]
+    ranking_method: str
+    ranking_caveat: Optional[str] = None
+
+
+class ReportDiscoverResponse(BaseModel):
+    """OpenAPI body for POST /api/v1/reports/discover."""
+    columns: List[Dict[str, Any]]
+    numeric_columns: List[str]
+    suggestions: Dict[str, Any]
+    periods: Optional[Dict[str, Any]] = None
+    metric_candidates: List[Dict[str, Any]]
+    time_candidates: List[Dict[str, Any]]
+    endorsement: Dict[str, Any]
+    context_hints: Dict[str, Any]
+    notice: str

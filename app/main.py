@@ -28,7 +28,7 @@ from app.schemas.requests import (
     OntologyTraverseRequest, OntologyActionExecRequest, OntologyFunctionEvalRequest,
     OntologyValidateCommitmentRequest, TraceImportRequest,
 )
-from app.schemas.responses import AnalysisResponse
+from app.schemas.responses import AnalysisResponse, InsightDiscoverResponse
 from app.cluster.session_manager import SessionManager
 from app.connectors.factory import ConnectorFactory, read_source
 from app.connectors.trace_importer import TraceImporter
@@ -444,9 +444,16 @@ def api_outliers(req: OutliersRequest):
         dimension_cols=req.dimension_cols, method=req.method,
         threshold=req.threshold, top_k=req.top_k,
     )
+    if res.get("evaluable") is False:
+        summary = (
+            f"{req.method} is not evaluable on {req.metric} "
+            "(MAD=0 or no finite values); cannot report outlier count."
+        )
+    else:
+        summary = f"{req.method} found {res['outlier_count']} outliers on {req.metric}."
     return AnalysisResponse(
         status="success", session_id=req.session_id,
-        summary_text=f"{req.method} found {res['outlier_count']} outliers on {req.metric}.",
+        summary_text=summary,
         statistics=res,
         data_preview=res.get("outliers"),
     )
@@ -475,14 +482,18 @@ def api_dominance(req: DominanceRequest):
         data_preview=res.get("top_contributors"),
     )
 
-@app.post("/api/v1/insights/discover")
+@app.post("/api/v1/insights/discover", response_model=InsightDiscoverResponse)
 def api_discover_insights(req: InsightDiscoverRequest):
     """Orchestrate Analysis Actions into structured insights + an Insight Graph + a data story."""
-    return discover_insights(
-        req.session_id, req.dataset_name, intent=req.intent,
-        target_metric=req.target_metric, category_col=req.category_col,
-        time_col=req.time_col, max_insights=req.max_insights,
-    )
+    try:
+        return discover_insights(
+            req.session_id, req.dataset_name, intent=req.intent,
+            target_metric=req.target_metric, category_col=req.category_col,
+            time_col=req.time_col, max_insights=req.max_insights,
+            outlier_method=req.outlier_method,
+        )
+    except ValueError as exc:
+        raise _client_error(exc) from exc
 
 # ----------------- Built-in runnable examples (industry demos) -----------------
 
@@ -1011,10 +1022,10 @@ def api_import_traces(req: TraceImportRequest):
 
 # Reusable business report APIs share the same engine as MCP.
 from app.schemas.requests import BusinessReportRequest, ReportDiscoverRequest
-from app.schemas.responses import BusinessReportResponse
+from app.schemas.responses import BusinessReportResponse, ReportDiscoverResponse
 from app.operators.business_report import discover_report, generate_business_report
 
-@app.post('/api/v1/reports/discover')
+@app.post('/api/v1/reports/discover', response_model=ReportDiscoverResponse)
 def api_report_discover(req: ReportDiscoverRequest):
     try:
         return discover_report(req.session_id, req.dataset_name, req.grain)
