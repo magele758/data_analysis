@@ -202,7 +202,7 @@ def variance_decomposition(
     description=(
         "Run ols, logistic, or ridge regression. OLS reports F-test, centered VIF (non-finite VIF is null with vif_infinite=true), "
         "and residual diagnostics; VIF > 10 adds suggested_next naming this tool and the REST endpoint with model_type='ridge'. "
-        "alpha must be finite and > 0 for every model_type when given (error otherwise); Ridge uses it as the L2 strength or selects one via RidgeCV when omitted. "
+        "alpha must be finite and > 0 for every model_type when given (error otherwise); Ridge uses it as the L2 strength or selects one via RidgeCV when omitted for a non-constant target; a constant dependent variable with alpha omitted skips cross-validation and returns alpha=null, alpha_selection='not_applicable'. "
         "Ridge reports training R², the full-precision alpha and coefficients without coefficient p-values or confidence intervals "
         "(inference='not_provided'). Rejects > 40 predictors or > 5,000,000 cells before loading data."
     ),

@@ -1,3 +1,5 @@
+import contextlib
+import math
 from typing import Dict, Any, List, Optional
 import duckdb
 import numpy as np
@@ -31,6 +33,19 @@ def _json_clean(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_json_clean(v) for v in value]
     return value
+
+
+def _finite_or_none(value: Any) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _fmt(value: Any, spec: str) -> str:
+    number = _finite_or_none(value)
+    return "不可计算" if number is None else format(number, spec)
 
 
 def _shifted(values: np.ndarray, label: str) -> np.ndarray:
@@ -69,6 +84,13 @@ def _fit_ridge(features: np.ndarray, target: np.ndarray, alpha: Optional[float])
     selection = "ridge_cv" if alpha is None else "fixed"
     chosen_alpha = float(_RIDGE_ALPHAS[0]) if alpha is None else float(alpha)
 
+    # Exact power-of-two rescale of extreme targets: dt.mean() of 7 * 1e308 would overflow.
+    target_scale = 1.0
+    y_abs_max = float(np.max(np.abs(target)))
+    if y_abs_max > 1e100 or 0.0 < y_abs_max < 1e-100:
+        target_scale = math.ldexp(1.0, max(math.frexp(y_abs_max)[1] - 1, -1022))
+        target = target / target_scale
+
     dt = _shifted(target, "the target")
     dt_mean = float(dt.mean())
     y_scale = float(np.abs(dt).max())
@@ -103,6 +125,8 @@ def _fit_ridge(features: np.ndarray, target: np.ndarray, alpha: Optional[float])
         raw = std_betas / col_scale
         intercept = y_mean + float(model.intercept_) * y_scale - float(raw @ (col_origin + col_mean))
         r2 = float(model.score(scaled, y_centered))
+        if target_scale != 1.0:
+            std_betas, raw, intercept = std_betas * target_scale, raw * target_scale, intercept * target_scale
     if not (np.isfinite(intercept) and np.isfinite(raw).all() and np.isfinite(std_betas).all() and np.isfinite(r2)):
         raise ValueError("Ridge regression result is not numerically representable; rescale or aggregate the data first.")
 
@@ -118,7 +142,7 @@ def _fit_ridge(features: np.ndarray, target: np.ndarray, alpha: Optional[float])
     offset_relative_error = None
     if large_offset:
         with np.errstate(all="ignore"):
-            standardized_pred = np.asarray(model.predict(scaled), dtype=float) * y_scale + y_mean
+            standardized_pred = (np.asarray(model.predict(scaled), dtype=float) * y_scale + y_mean) * target_scale
             original_pred = intercept + features @ raw
             denom = np.maximum(np.abs(standardized_pred), 1.0)
             relative = np.abs(original_pred - standardized_pred) / denom
@@ -170,8 +194,20 @@ def _centered_vif_report(X_raw) -> List[Dict[str, Any]]:
         _VIF_SINGULAR,
         (max(n_rows, int(usable.size) + 1) * np.finfo(float).eps * 16.0) ** 2,
     )
+    # Exact rank test: a column that the remaining columns reproduce (removing it leaves the
+    # rank unchanged) is perfectly collinear even when lstsq cancellation leaves a finite ratio.
+    rank_singular = set()
+    if usable.size > 1:
+        design_cols = standardized[:, usable]
+        r_all = int(np.linalg.matrix_rank(design_cols))
+        if r_all < usable.size:
+            for pos, col in enumerate(usable):
+                keep = [k for k in range(usable.size) if k != pos]
+                r_without = int(np.linalg.matrix_rank(design_cols[:, keep])) if keep else 0
+                if r_without == r_all:
+                    rank_singular.add(int(col))
     for j, name in enumerate(names):
-        if constant[j]:
+        if constant[j] or j in rank_singular:
             report.append({
                 "variable": name,
                 "vif": None,
@@ -227,7 +263,10 @@ def _scan_once(c, count_sql: str, sql: str, max_rows: int):
             raise _ResultCleared()
         if int(row[0]) > max_rows:
             raise ValueError(_CELL_CAP_MESSAGE)
-        return c.execute(sql).df()
+        raw = c.execute(sql).df()
+        if raw is None:
+            raise _ResultCleared()
+        return raw
     except ValueError:
         raise
     except Exception as exc:
@@ -236,28 +275,67 @@ def _scan_once(c, count_sql: str, sql: str, max_rows: int):
         raise
 
 
-def _scan_table(con, count_sql: str, sql: str, max_rows: int):
-    """COUNT(*) then bounded SELECT on an independent cursor.
+def _find_dataset_meta(sess, dataset_name: str):
+    datasets = getattr(sess, "datasets", None) or {}
+    meta = datasets.get(dataset_name)
+    if meta is None:
+        meta = next((m for k, m in datasets.items() if k.lower() == dataset_name.lower()), None)
+    return meta
 
-    A cursor is immune to register()/queries on the shared connection landing between
-    execute() and fetch. Datasets registered via con.register() are connection-local
-    temp views that a cursor cannot see; only then fall back to the shared connection
-    and retry if a concurrent call cleared the result set.
-    """
-    if hasattr(con, "cursor"):
-        cur = con.cursor()
-        try:
-            return _scan_once(cur, count_sql, sql, max_rows)
-        except duckdb.CatalogException:
-            pass
-        finally:
-            cur.close()
+
+def _has_temp_view(con, dataset_name: str) -> bool:
+    try:
+        row = con.execute(
+            "SELECT 1 FROM duckdb_views() WHERE temporary AND lower(view_name) = lower(?)",
+            [dataset_name],
+        ).fetchone()
+    except Exception:
+        return True  # cannot tell: stay on the shared connection, which resolves every view
+    return row is not None
+
+
+def _scan_retrying(open_target, count_sql: str, sql: str, max_rows: int, close: bool):
     for attempt in range(_SCAN_RETRIES):
+        target = open_target()
         try:
-            return _scan_once(con, count_sql, sql, max_rows)
+            return _scan_once(target, count_sql, sql, max_rows)
         except _ResultCleared:
             if attempt == _SCAN_RETRIES - 1:
                 raise
+        finally:
+            if close:
+                target.close()
+
+
+def _scan_table(sess, con, dataset_name: str, count_sql: str, sql: str, max_rows: int):
+    """COUNT(*) then bounded SELECT, serialized with register_dataset/run_duckdb_sql.
+
+    The whole scan holds sess._lock. Registered views shadow same-named persistent tables:
+    a dataset in sess.datasets is re-registered zero-copy on an independent cursor; a
+    connection-local view made by con.register() is read on the shared connection (a cursor
+    cannot see it); anything else is a persistent table read on a cursor. A cleared or None
+    result (a concurrent call on the shared connection) is retried.
+    """
+    lock = getattr(sess, "_lock", None)
+    with lock if lock is not None else contextlib.nullcontext():
+        if hasattr(con, "cursor"):
+            meta = _find_dataset_meta(sess, dataset_name)
+            if meta is not None:
+                def open_cursor():
+                    cur = con.cursor()
+                    try:
+                        cur.register(meta.name, meta.table)
+                    except Exception:
+                        cur.close()
+                        raise
+                    return cur
+                return _scan_retrying(open_cursor, count_sql, sql, max_rows, close=True)
+            if not _has_temp_view(con, dataset_name):
+                try:
+                    return _scan_retrying(con.cursor, count_sql, sql, max_rows, close=True)
+                except duckdb.CatalogException:
+                    pass
+        return _scan_retrying(lambda: con, count_sql, sql, max_rows, close=False)
 
 
 def run_spss_regression(
@@ -288,7 +366,7 @@ def run_spss_regression(
     width = len(independent_vars) + 1
     max_rows = _MAX_CELLS // width
     sql = f"SELECT {cols_sql} FROM {table_ref} LIMIT {max_rows + 1}"
-    raw = _scan_table(con, f"SELECT COUNT(*) FROM {table_ref}", sql, max_rows)
+    raw = _scan_table(sess, con, dataset_name, f"SELECT COUNT(*) FROM {table_ref}", sql, max_rows)
     if len(raw) > max_rows:
         raise ValueError(_CELL_CAP_MESSAGE)
     # Use the fetched row count so rows_scanned == rows_used + nulls_dropped under concurrent writes.
@@ -409,12 +487,19 @@ def run_spss_regression(
         adj_r2 = float(model.rsquared_adj)
         f_stat = float(model.fvalue)
         f_p = float(model.f_pvalue)
+        f_p_clean = _finite_or_none(model.f_pvalue)
 
+        r2_txt, adj_txt = _fmt(r2, ".4f"), _fmt(adj_r2, ".4f")
+        if f_p_clean is None:
+            global_clause = "全局显著性 F 检验 p 值不可计算（自由度不足或无法评估），不作显著性判断。"
+        else:
+            global_clause = (
+                f"F({int(model.df_model)}, {int(model.df_resid)}) = {_fmt(f_stat, '.3f')}, p = {f_p_clean:.6f}. "
+                f"The overall model is {'statistically significant (p<0.05)' if f_p_clean < 0.05 else 'not statistically significant'}."
+            )
         conclusion = (
-            f"OLS Regression Model: R² = {r2:.4f}, Adjusted R² = {adj_r2:.4f}, "
-            f"F({int(model.df_model)}, {int(model.df_resid)}) = {f_stat:.3f}, p = {f_p:.6f}. "
-            f"The overall model is {'statistically significant (p<0.05)' if f_p < 0.05 else 'not statistically significant'}. "
-            f"Durbin-Watson residual autocorrelation = {dw_stat:.3f} (~2 indicates no autocorrelation)."
+            f"OLS Regression Model: R² = {r2_txt}, Adjusted R² = {adj_txt}. {global_clause} "
+            f"Durbin-Watson residual autocorrelation = {_fmt(dw_stat, '.3f')} (~2 indicates no autocorrelation)."
         )
 
         result = {
@@ -474,12 +559,19 @@ def run_spss_regression(
                 "significant": bool(logit_model.pvalues[var_name] < 0.05)
             })
 
+        llr_p_clean = _finite_or_none(logit_model.llr_pvalue)
+        if llr_p_clean is None:
+            llr_clause = "似然比检验 p 值不可计算（自由度不足或无法评估），不作显著性判断。"
+        else:
+            llr_clause = f"LLR p = {llr_p_clean:.6f}."
+        logit_conclusion = f"Binary Logistic Regression: Pseudo R² = {_fmt(logit_model.prsquared, '.4f')}, {llr_clause}"
+
         return _json_clean({
             "model_type": "Binary Logistic Regression",
             "pseudo_r_squared": round(float(logit_model.prsquared), 4),
             "llr_p_value": round(float(logit_model.llr_pvalue), 6),
             "coefficients": coef_list,
-            "formal_conclusion": f"Binary Logistic Regression: Pseudo R² = {logit_model.prsquared:.4f}, LLR p = {logit_model.llr_pvalue:.6f}.",
+            "formal_conclusion": logit_conclusion,
             "rows_used": int(len(df)),
             "nulls_dropped": int(nulls_dropped),
             "evidence": evidence(

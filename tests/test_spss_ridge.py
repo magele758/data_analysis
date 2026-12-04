@@ -648,3 +648,150 @@ def test_logistic_missing_p_values_are_reported_as_not_computable():
     assert "不可计算" in text
     for forbidden in ("1.0000e+00", "0.0000", "不显著", "显著有效"):
         assert forbidden not in text
+
+
+def _slope_of(report, name="x"):
+    key = "unstandardized_B"
+    return next(c[key] for c in report["coefficients"] if c["variable"] == name)
+
+
+@pytest.mark.parametrize("model_type", ["ols", "ridge"])
+@pytest.mark.parametrize("via", ["register_dataset", "con_register"])
+def test_registered_view_shadows_same_named_persistent_table(regression_session, model_type, via):
+    import pyarrow as pa
+
+    x = np.arange(30, dtype=float)
+    con = regression_session.get_duckdb_conn()
+    name = f"dup_{via}"
+    # Persistent table has slope -3; the registered view has slope +2. The view must win.
+    con.execute(f"CREATE TABLE {name} AS SELECT * FROM (SELECT i::DOUBLE AS x, -3.0 * i + 1 AS y FROM range(30) t(i))")
+    good = pd.DataFrame({"x": x, "y": 2.0 * x + 5.0 + np.sin(x)})
+    if via == "register_dataset":
+        regression_session.register_dataset(name, pa.Table.from_pandas(good))
+    else:
+        con.register(name, good)
+    report = run_spss_regression(
+        session_id=regression_session.session_id, dataset_name=name, dependent_var="y",
+        independent_vars=["x"], model_type=model_type, alpha=1e-6 if model_type == "ridge" else None,
+    )
+    assert 1.9 < _slope_of(report) < 2.1
+    assert report["rows_used"] == 30
+
+
+def test_scan_holds_session_lock_and_retries_none_result(regression_session):
+    import threading
+    import time
+    from app.operators.spss import regression
+
+    base = _make_table(regression_session, "lock_scan", y=np.arange(20.0) * 2, x=np.arange(20.0))
+    session = SessionManager().get_session(base["session_id"])
+    params = base | {"dependent_var": "y", "independent_vars": ["x"], "model_type": "ols"}
+
+    done = threading.Event()
+    errors = []
+
+    def worker():
+        try:
+            run_spss_regression(**params)
+        except Exception as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+        finally:
+            done.set()
+
+    with session._lock:
+        thread = threading.Thread(target=worker)
+        thread.start()
+        time.sleep(0.3)
+        assert not done.is_set()  # the scan waits for register_dataset/run_duckdb_sql
+    thread.join(timeout=10)
+    assert done.is_set() and not errors
+
+    real = session.get_duckdb_conn()
+    calls = {"df": 0}
+
+    class Handle:
+        def execute(self, sql, *args):
+            result = real.execute(sql, *args)
+            if "COUNT(*)" in sql:
+                return result
+
+            class Frame:
+                def df(self_inner):
+                    calls["df"] += 1
+                    return None if calls["df"] == 1 else result.df()
+
+            return Frame()
+
+    session.get_duckdb_conn = lambda: Handle()
+    report = run_spss_regression(**params)
+    assert calls["df"] == 2
+    assert report["rows_used"] == 20
+    assert regression._SCAN_RETRIES >= 2
+
+
+def _collinear_report(session, name, build, independent):
+    x = np.tile([-1.0, -1.0, 1.0, 1.0], 20)
+    z = np.tile([-1.0, 1.0, -1.0, 1.0], 20)
+    cols = build(x, z)
+    y = x + 0.5 * z + np.random.default_rng(5).normal(scale=0.1, size=x.size)
+    base = _make_table(session, name, y=y, **cols)
+    report = run_spss_regression(**base, dependent_var="y", independent_vars=independent, model_type="ols")
+    return {row["variable"]: row for row in report["multicollinearity_vif"]}
+
+
+def test_rank_deficient_three_columns_are_all_infinite_vif(regression_session):
+    rows = _collinear_report(
+        regression_session, "rank3", lambda x, z: {"x": x, "z": z, "x2": x + 2.0 ** -30 * z}, ["x", "z", "x2"]
+    )
+    for name in ("x", "z", "x2"):
+        assert rows[name]["vif"] is None
+        assert rows[name]["vif_infinite"] is True
+        assert rows[name]["multicollinearity_warning"] is True
+
+
+def test_rank_deficient_group_leaves_independent_column_finite(regression_session):
+    rng = np.random.default_rng(9)
+    rows = _collinear_report(
+        regression_session, "rank4",
+        lambda x, z: {"x": x, "z": z, "x2": x + 2.0 ** -30 * z, "w": rng.normal(size=x.size)},
+        ["x", "z", "x2", "w"],
+    )
+    for name in ("x", "z", "x2"):
+        assert rows[name]["vif"] is None and rows[name]["vif_infinite"] is True
+    assert rows["w"]["vif"] is not None and rows["w"]["vif"] < 10
+    assert rows["w"].get("vif_infinite") is not True
+
+
+def test_zero_df_formal_conclusion_has_no_nan_or_significance_claim(regression_session, http_client):
+    base = _make_table(regression_session, "zero_df_fc", x=[0.0, 1.0], y=[1.0, 4.0])
+    payload = base | {"dependent_var": "y", "independent_vars": ["x"], "model_type": "ols"}
+    response = http_client.post("/api/v1/tools/spss_regression", json=payload)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    for text in (body["summary_text"], body["statistics"]["formal_conclusion"]):
+        for forbidden in ("nan", "NaN", "不显著", "显著有效", "not statistically", "statistically significant"):
+            assert forbidden not in text
+    assert "不可计算" in body["statistics"]["formal_conclusion"]
+
+
+@pytest.mark.parametrize("r2", [None, float("nan"), float("inf")])
+def test_ridge_narrative_marks_non_finite_r_squared_not_computable(r2):
+    for extra in ({"alpha": 1.0, "alpha_selection": "fixed"}, {"alpha": None, "alpha_selection": "not_applicable"},
+                  {"alpha": float("nan"), "alpha_selection": "fixed"}):
+        text = NarrativeBuilder.generate_regression_narrative(
+            {"model_type": "Ridge Regression", "inference": "not_provided", "r_squared": r2, **extra}
+        )
+        assert "不可计算" in text
+        for forbidden in ("0.0000", "nan", "inf"):
+            assert forbidden not in text
+
+
+def test_ridge_huge_target_scales_without_overflow(regression_session):
+    x = np.array([0.0, 1, 1, 1, 1, 1, 1, 1])
+    base = _make_table(regression_session, "huge_y", x=x, y=1e308 * x)
+    report = run_spss_regression(**base, dependent_var="y", independent_vars=["x"], model_type="ridge", alpha=1.0)
+    json.dumps(report, allow_nan=False)
+    intercept = report["coefficients"][0]["unstandardized_B"]
+    slope = _slope_of(report)
+    assert np.isfinite(intercept) and np.isfinite(slope)
+    assert np.isfinite(intercept + slope)
