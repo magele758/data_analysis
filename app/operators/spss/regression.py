@@ -131,12 +131,10 @@ def _fit_ridge(features: np.ndarray, target: np.ndarray, alpha: Optional[float])
     if not (np.isfinite(intercept) and np.isfinite(raw).all() and np.isfinite(std_betas).all() and np.isfinite(r2)):
         raise ValueError("Ridge regression result is not numerically representable; rescale or aggregate the data first.")
 
-    # The reported original-scale model must reproduce finite predictions on every training row.
-    with np.errstate(all="ignore"):
-        xb = features @ raw
-        original_pred = intercept + xb
-    if not (np.isfinite(xb).all() and np.isfinite(original_pred).all()):
-        raise ValueError("Ridge regression result is not numerically representable; rescale or aggregate the data first.")
+    not_representable = "Ridge regression result is not numerically representable; rescale or aggregate the data first."
+    # A non-constant predictor with a non-zero standardized weight must keep a non-zero raw slope.
+    if np.any((~constant) & (std_betas != 0.0) & (raw == 0.0)):
+        raise ValueError(not_representable)
 
     # Original-scale intercept subtracts B·center. A center that is huge next to the
     # column scale cancels when users reconstruct predictions as intercept + X @ B.
@@ -147,17 +145,24 @@ def _fit_ridge(features: np.ndarray, target: np.ndarray, alpha: Optional[float])
         if scale > 0 and np.isfinite(center) and abs(center) / scale > _OFFSET_RATIO:
             large_offset = True
             break
-    offset_relative_error = None
-    if large_offset:
-        with np.errstate(all="ignore"):
-            standardized_pred = (np.asarray(model.predict(scaled), dtype=float) * y_scale + y_mean) * target_scale
-            denom = np.maximum(np.abs(standardized_pred), 1.0)
-            relative = np.abs(original_pred - standardized_pred) / denom
-            offset_relative_error = float(np.max(relative)) if relative.size else 0.0
-        if not np.isfinite(offset_relative_error) or offset_relative_error > _OFFSET_PRED_REL_TOL:
-            raise ValueError(
-                "Ridge regression result is not numerically representable; rescale or aggregate the data first."
-            )
+
+    # The reported original-scale model must reproduce the standardized-model predictions on
+    # every training row, measured against the true target scale.
+    with np.errstate(all="ignore"):
+        standardized_pred = (np.asarray(model.predict(scaled), dtype=float) * y_scale + y_mean) * target_scale
+        xb = features @ raw
+        original_pred = intercept + xb
+        spread = float(y_scale * target_scale)
+        scale_ref = np.maximum(np.abs(standardized_pred), spread if (np.isfinite(spread) and spread > 0.0) else 1.0)
+        relative = np.abs(original_pred - standardized_pred) / scale_ref
+        pred_rel_error = float(np.max(relative)) if relative.size else 0.0
+    if (
+        not (np.isfinite(xb).all() and np.isfinite(original_pred).all() and np.isfinite(standardized_pred).all()
+             and np.isfinite(pred_rel_error))
+        or pred_rel_error > _OFFSET_PRED_REL_TOL
+    ):
+        raise ValueError(not_representable)
+    offset_relative_error = pred_rel_error if large_offset else None
     return intercept, raw, std_betas, constant, r2, chosen_alpha, selection, offset_relative_error
 
 
@@ -263,17 +268,39 @@ class _ResultCleared(Exception):
     """A concurrent register/query on the shared connection cleared our open result."""
 
 
+class ConcurrentScanError(RuntimeError):
+    """Regression scan kept being interrupted by concurrent queries on the shared connection."""
+
+
 def _ascii_lower(name: str) -> str:
     """DuckDB identifier folding: only ASCII letters are case-insensitive."""
     return "".join(chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch for ch in name)
+
+
+def _temp_lookup_name(dataset_name: str) -> Optional[str]:
+    """Bare name that DuckDB resolves against temporary objects, else None.
+
+    `T`, `main.T`, `temp.T` and `temp.main.T` all prefer a temporary view/table named T.
+    Any other qualification (e.g. `memory.main.T`) addresses the persistent catalog directly.
+    """
+    parts = [p.strip().strip('"') for p in dataset_name.split(".")]
+    if len(parts) == 1:
+        return parts[0]
+    if len(parts) == 2 and _ascii_lower(parts[0]) in ("main", "temp"):
+        return parts[1]
+    if len(parts) == 3 and _ascii_lower(parts[0]) == "temp" and _ascii_lower(parts[1]) == "main":
+        return parts[2]
+    return None
 
 
 def _scan_once(c, table_ref: str, all_vars: List[str], max_rows: int):
     """COUNT(*) then bounded SELECT using per-attempt unique aliases.
 
     A concurrent unlocked query on a shared connection can replace our open result between
-    execute() and fetch. Every alias carries a random nonce, so a foreign result set can
-    never match and is retried instead of being returned as if it were our table.
+    execute() and fetch. Every alias carries a random nonce and is verified on a DataFrame
+    (which always carries the real column names), so a foreign result set can never match
+    and is retried instead of being returned as if it were our table.
+    The returned frame has unique positional column names (dependent first).
     """
     nonce = uuid.uuid4().hex[:12]
     cnt_alias = f"__reg_cnt_{nonce}"
@@ -282,19 +309,15 @@ def _scan_once(c, table_ref: str, all_vars: List[str], max_rows: int):
     cols = ", ".join(f'{safe_ident(col)} AS "{alias}"' for col, alias in zip(all_vars, col_aliases))
     sql = f"SELECT {cols} FROM {table_ref} LIMIT {max_rows + 1}"
     try:
-        res = c.execute(count_sql)
-        row = res.fetchone()
-        if row is None or len(row) != 1:
+        cnt_df = c.execute(count_sql).df()
+        if cnt_df is None or list(cnt_df.columns) != [cnt_alias] or len(cnt_df) != 1:
             raise _ResultCleared()
-        description = getattr(res, "description", None) or getattr(c, "description", None)
-        if description is not None and [d[0] for d in description] != [cnt_alias]:
-            raise _ResultCleared()
-        if int(row[0]) > max_rows:
+        if int(cnt_df.iloc[0, 0]) > max_rows:
             raise ValueError(_CELL_CAP_MESSAGE)
         raw = c.execute(sql).df()
         if raw is None or list(raw.columns) != col_aliases:
             raise _ResultCleared()
-        raw.columns = list(all_vars)
+        raw.columns = [f"__col_{i}" for i in range(len(all_vars))]
         return raw
     except ValueError:
         raise
@@ -304,33 +327,66 @@ def _scan_once(c, table_ref: str, all_vars: List[str], max_rows: int):
         raise
 
 
-def _find_dataset_meta(sess, dataset_name: str):
-    """Latest registration wins among case-variant names (matches the main-connection view)."""
+def _query_temp_names(con, sql_template: str) -> Optional[List[str]]:
+    """Run a one-column catalog query with a per-attempt nonce alias; None when retries run out.
+
+    sql_template uses {alias} as the output column alias. A foreign result set that replaced
+    ours on a shared connection cannot carry the alias, so it is retried, never trusted.
+    """
+    for _ in range(_SCAN_RETRIES):
+        alias = f"__reg_cat_{uuid.uuid4().hex[:12]}"
+        try:
+            df = con.execute(sql_template.format(alias=alias)).df()
+        except Exception as exc:
+            if "No open result set" in str(exc):
+                continue
+            return None
+        if df is not None and list(df.columns) == [alias]:
+            return [str(v) for v in df[alias].tolist()]
+    return None
+
+
+_TEMP_VIEWS_SQL = 'SELECT view_name AS "{alias}" FROM duckdb_views() WHERE temporary AND NOT internal'
+_TEMP_OBJECTS_SQL = (
+    _TEMP_VIEWS_SQL
+    + ' UNION ALL SELECT table_name AS "{alias}" FROM duckdb_tables() WHERE temporary AND NOT internal'
+)
+
+
+def _find_dataset_meta(sess, con, bare_name: Optional[str]):
+    """Latest registration wins among case-variant names (matches the main-connection view).
+
+    The main connection's temporary view keeps the exact spelling of the last register(),
+    so it decides between several case variants; no guess from loaded_at ordering.
+    """
+    if bare_name is None:
+        return None
     datasets = getattr(sess, "datasets", None) or {}
-    target = _ascii_lower(dataset_name)
-    best, best_key = None, None
-    for idx, (key, meta) in enumerate(datasets.items()):
-        if _ascii_lower(key) != target:
-            continue
-        rank = (getattr(meta, "loaded_at", 0.0), idx)
-        if best_key is None or rank > best_key:
-            best, best_key = meta, rank
-    return best
+    target = _ascii_lower(bare_name)
+    candidates = [(key, meta) for key, meta in datasets.items() if _ascii_lower(key) == target]
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0][1]
+    names = _query_temp_names(con, _TEMP_VIEWS_SQL)
+    if names is None:
+        return None
+    for name in names:
+        if _ascii_lower(name) == target and name in datasets:
+            return datasets[name]
+    return None
 
 
 def _has_temp_object(con, dataset_name: str) -> bool:
     """True when a temporary view or table may shadow a same-named persistent table."""
-    target = _ascii_lower(dataset_name)
-    try:
-        for query in (
-            "SELECT view_name FROM duckdb_views() WHERE temporary",
-            "SELECT table_name FROM duckdb_tables() WHERE temporary",
-        ):
-            if any(_ascii_lower(str(r[0])) == target for r in con.execute(query).fetchall()):
-                return True
-    except Exception:
+    bare = _temp_lookup_name(dataset_name)
+    if bare is None:
+        return False
+    names = _query_temp_names(con, _TEMP_OBJECTS_SQL)
+    if names is None:
         return True  # cannot tell: stay on the shared connection, which resolves every object
-    return False
+    target = _ascii_lower(bare)
+    return any(_ascii_lower(n) == target for n in names)
 
 
 def _scan_retrying(open_target, table_ref: str, all_vars: List[str], max_rows: int, close: bool):
@@ -340,7 +396,7 @@ def _scan_retrying(open_target, table_ref: str, all_vars: List[str], max_rows: i
             return _scan_once(target, table_ref, all_vars, max_rows)
         except _ResultCleared:
             if attempt == _SCAN_RETRIES - 1:
-                raise RuntimeError("Concurrent session query interrupted regression scan; please retry.")
+                raise ConcurrentScanError("Concurrent session query interrupted regression scan; please retry.")
         finally:
             if close:
                 target.close()
@@ -349,16 +405,17 @@ def _scan_retrying(open_target, table_ref: str, all_vars: List[str], max_rows: i
 def _scan_table(sess, con, dataset_name: str, table_ref: str, all_vars: List[str], max_rows: int):
     """COUNT(*) then bounded SELECT, serialized with register_dataset/run_duckdb_sql.
 
-    The whole scan holds sess._lock. Registered views shadow same-named persistent tables:
-    a dataset in sess.datasets is re-registered zero-copy on an independent cursor; a
-    connection-local view or temp table/view is read on the shared connection (a cursor
-    cannot see it); anything else is a persistent table read on a cursor. A cleared, None or
-    foreign (nonce-mismatched) result from a concurrent call is retried.
+    The whole scan holds sess._lock. Registered views shadow same-named persistent tables
+    (also under main./temp./temp.main. qualification): a dataset in sess.datasets is
+    re-registered zero-copy on an independent cursor; a connection-local view or temp
+    table/view is read on the shared connection (a cursor cannot see it); anything else is a
+    persistent table read on a cursor. A cleared, None or foreign (nonce-mismatched) result
+    from a concurrent call is retried.
     """
     lock = getattr(sess, "_lock", None)
     with lock if lock is not None else contextlib.nullcontext():
         if hasattr(con, "cursor"):
-            meta = _find_dataset_meta(sess, dataset_name)
+            meta = _find_dataset_meta(sess, con, _temp_lookup_name(dataset_name))
             if meta is not None:
                 def open_cursor():
                     cur = con.cursor()
@@ -413,8 +470,10 @@ def run_spss_regression(
     df = raw.dropna()
     nulls_dropped = rows_scanned - int(len(df))
 
-    Y = df[dependent_var]
-    X_raw = df[independent_vars]
+    # Positional slicing: dependent_var may also appear among independent_vars.
+    Y = df.iloc[:, 0].rename(dependent_var)
+    X_raw = df.iloc[:, 1:].copy()
+    X_raw.columns = list(independent_vars)
     kind = model_type.lower()
     if kind == "ridge":
         if len(df) < 2 or not independent_vars:

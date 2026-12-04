@@ -433,6 +433,17 @@ def test_perfect_collinearity_reports_null_vif_with_flags(regression_session):
     assert "suggested_next" in report
 
 
+def _fake_count(sql, value):
+    """Stand-in COUNT(*) result whose DataFrame carries the query's real nonce alias."""
+    alias = re.search(r'AS "(__reg_cnt_\w+)"', sql).group(1)
+
+    class CountResult:
+        def df(self):
+            return pd.DataFrame({alias: [value]})
+
+    return CountResult()
+
+
 def test_cell_cap_is_checked_by_count_before_materializing(ridge_sample, monkeypatch):
     from app.operators.spss import regression
 
@@ -475,11 +486,7 @@ def test_cell_cap_limit_blocks_rows_added_after_count(regression_session, monkey
         def execute(self, sql, *args):
             queries.append(sql)
             if "COUNT(*)" in sql:
-                class CountResult:
-                    def fetchone(self):
-                        return (2,)
-
-                return CountResult()
+                return _fake_count(sql, 2)
             result = real.execute(sql, *args)
 
             class FrameResult:
@@ -515,11 +522,7 @@ def test_rows_scanned_uses_fetched_rows_when_count_is_stale(regression_session, 
     class Connection:
         def execute(self, sql, *args):
             if "COUNT(*)" in sql:
-                class CountResult:
-                    def fetchone(self):
-                        return (3,)  # stale: far smaller than the 40 rows actually fetched
-
-                return CountResult()
+                return _fake_count(sql, 3)  # stale: far smaller than the 40 rows actually fetched
             return real.execute(sql, *args)
 
     session.get_duckdb_conn = lambda: Connection()
@@ -572,12 +575,9 @@ def test_count_and_select_survive_concurrent_register_on_main_connection(regress
         def __init__(self, inner, hook):
             self.inner, self.hook = inner, hook
 
-        def fetchone(self):
+        def df(self):
             if self.hook:
                 self.hook()
-            return self.inner.fetchone()
-
-        def df(self):
             return self.inner.df()
 
     class Handle:
@@ -904,3 +904,178 @@ def test_ridge_original_scale_overflow_is_rejected_on_rest_and_mcp(regression_se
                 await client.call_tool("spss_regression_analysis", payload)
 
     asyncio.run(check_mcp())
+
+
+# ---------------- focused fix round 2 ----------------
+
+def _shadow_pair(session):
+    con = session.get_duckdb_conn()
+    con.register("_persisted_src", _line_frame(8, -3.0))
+    con.register("_temp_src", _line_frame(5, 2.0))
+    con.execute("CREATE TABLE Shadowed AS SELECT * FROM _persisted_src")
+    con.execute("CREATE TEMP TABLE Shadowed AS SELECT * FROM _temp_src")
+    return con
+
+
+@pytest.mark.parametrize("model_type", ["ols", "ridge"])
+@pytest.mark.parametrize(
+    "name, rows, slope",
+    [
+        ("Shadowed", 5, 2.0), ("main.Shadowed", 5, 2.0), ("temp.Shadowed", 5, 2.0),
+        ("temp.main.Shadowed", 5, 2.0), ("memory.main.Shadowed", 8, -3.0),
+    ],
+)
+def test_qualified_names_resolve_temp_first_except_explicit_catalog(regression_session, model_type, name, rows, slope):
+    _shadow_pair(regression_session)
+    report = _ridge_or_ols(regression_session, name, model_type)
+    assert report["rows_used"] == rows
+    assert abs(_slope_of(report) - slope) < 0.2
+
+
+class _Interposer:
+    """Shared-connection stand-in: `hook(sql)` may return a foreign SQL/result run after ours."""
+
+    def __init__(self, con, hook):
+        self.con, self.hook = con, hook
+
+    def execute(self, sql, *args):
+        foreign = self.hook(sql)
+        result = self.con.execute(sql, *args)
+        if foreign is None:
+            return result
+        return self.con.execute(foreign) if isinstance(foreign, str) else foreign
+
+    def cursor(self):
+        return self.con.cursor()
+
+
+@pytest.mark.parametrize("model_type", ["ols", "ridge"])
+def test_catalog_probe_is_nonce_checked_and_never_misroutes_to_persistent_table(regression_session, model_type):
+    con = _shadow_pair(regression_session)
+    session = SessionManager().get_session(regression_session.session_id)
+    injected = []
+
+    def hook(sql):
+        if "__reg_cat_" in sql and len(injected) < 2:
+            injected.append(sql)
+            return "SELECT 'unrelated' AS view_name"
+        return None
+
+    session.get_duckdb_conn = lambda: _Interposer(con, hook)
+    report = _ridge_or_ols(regression_session, "Shadowed", model_type)
+    assert len(injected) == 2
+    assert report["rows_used"] == 5 and abs(_slope_of(report) - 2.0) < 0.2
+
+
+def test_exhausted_catalog_probe_fails_safe_to_shared_connection(regression_session):
+    con = _shadow_pair(regression_session)
+    session = SessionManager().get_session(regression_session.session_id)
+    seen = {"foreign": 0}
+
+    def hook(sql):
+        if "duckdb_views()" in sql and "__reg_cat_" in sql:
+            seen["foreign"] += 1
+            return "SELECT 1 AS other"
+        return None
+
+    session.get_duckdb_conn = lambda: _Interposer(con, hook)
+    report = _ridge_or_ols(regression_session, "Shadowed", "ols")
+    assert seen["foreign"] >= 5
+    assert report["rows_used"] == 5 and abs(_slope_of(report) - 2.0) < 0.2
+
+
+@pytest.mark.parametrize("model_type", ["ols", "ridge"])
+def test_count_is_nonce_checked_even_when_description_is_missing(regression_session, model_type):
+    con = regression_session.get_duckdb_conn()
+    con.register("count_probe", _line_frame(5, 2.0))
+    session = SessionManager().get_session(regression_session.session_id)
+    injected = []
+
+    class Foreign:
+        description = None  # a concurrent query cleared the description and returned 3M rows
+
+        def fetchone(self):
+            return (3_000_000,)
+
+        def df(self):
+            return pd.DataFrame({"n": [3_000_000]})
+
+    def hook(sql):
+        if "__reg_cnt_" in sql and not injected:
+            injected.append(sql)
+            return Foreign()
+        return None
+
+    session.get_duckdb_conn = lambda: _Interposer(con, hook)
+    report = _ridge_or_ols(regression_session, "count_probe", model_type)
+    assert len(injected) == 1
+    assert report["rows_used"] == 5
+
+
+def test_rest_returns_503_with_retry_after_when_concurrent_scan_retries_are_exhausted(regression_session, http_client):
+    con = regression_session.get_duckdb_conn()
+    con.register("busy_t", _line_frame(8, 2.0))
+    session = SessionManager().get_session(regression_session.session_id)
+
+    def hook(sql):
+        return "SELECT x, y FROM busy_t" if "LIMIT" in sql else None
+
+    session.get_duckdb_conn = lambda: _Interposer(con, hook)
+    payload = {"session_id": regression_session.session_id, "dataset_name": "busy_t", "dependent_var": "y",
+               "independent_vars": ["x"], "model_type": "ols"}
+    response = http_client.post(PATH, json=payload)
+    assert response.status_code == 503, response.text
+    assert response.headers["retry-after"] == "1"
+    assert "Concurrent session query interrupted" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("model_type", ["ols", "ridge"])
+def test_case_variant_latest_wins_with_frozen_clock(regression_session, model_type, monkeypatch):
+    import pyarrow as pa
+    import time
+
+    monkeypatch.setattr(time, "time", lambda: 1_700_000_000.0)
+
+    def register(name, slope):
+        regression_session.register_dataset(name, pa.Table.from_pandas(_line_frame(12, slope)))
+
+    register("CaseFold", 2.0)
+    register("casefold", -7.0)
+    register("CaseFold", 5.0)
+    for name in ("CaseFold", "casefold", "main.CaseFold"):
+        assert 4.8 < _slope_of(_ridge_or_ols(regression_session, name, model_type)) < 5.2, name
+
+
+@pytest.mark.parametrize("model_type", ["ols", "ridge"])
+def test_dependent_variable_may_also_be_the_only_predictor(regression_session, http_client, model_type):
+    base = _make_table(regression_session, "y_on_y", y=np.arange(12.0) + np.sin(np.arange(12.0)))
+    payload = base | {"dependent_var": "y", "independent_vars": ["y"], "model_type": model_type}
+    if model_type == "ridge":
+        payload["alpha"] = 1.0
+    response = http_client.post(PATH, json=payload)
+    assert response.status_code == 200, response.text
+
+
+def test_ridge_coefficient_underflow_is_rejected_on_rest_and_mcp(regression_session, http_client):
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+    from app.mcp_server import mcp
+
+    base = _make_table(regression_session, "ridge_underflow", x=[-1e200, 0.0, 1e200], y=[-1e-150, 0.0, 1e-150])
+    payload = base | {"dependent_var": "y", "independent_vars": ["x"], "model_type": "ridge", "alpha": 0.1}
+    response = http_client.post(PATH, json=payload)
+    assert response.status_code == 400, response.text
+    assert "not numerically representable" in response.text
+
+    async def check_mcp():
+        async with Client(mcp) as client:
+            with pytest.raises(ToolError, match="not numerically representable"):
+                await client.call_tool("spss_regression_analysis", payload)
+
+    asyncio.run(check_mcp())
+
+
+def test_ridge_tiny_but_representable_target_still_fits(regression_session):
+    base = _make_table(regression_session, "tiny_y", x=[1.0, 2.0, 3.0], y=[1e-6, 2e-6, 3e-6])
+    report = run_spss_regression(**base, dependent_var="y", independent_vars=["x"], model_type="ridge", alpha=1e-6)
+    assert abs(_slope_of(report) - 1e-6) < 1e-9

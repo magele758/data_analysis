@@ -40,7 +40,7 @@ from app.operators.correlation import run_correlation_analysis
 from app.operators.olap import run_olap_query, run_pivot_table
 from app.distributed_ops.dist_driver import DistributedDriverAnalysis
 from app.operators.spss.hypothesis import run_spss_hypothesis_test
-from app.operators.spss.regression import run_spss_regression
+from app.operators.spss.regression import ConcurrentScanError, run_spss_regression
 from app.operators.insights.outliers import detect_outliers
 from app.operators.insights.trends import detect_trends
 from app.operators.insights.dominance import detect_dominance
@@ -346,6 +346,8 @@ def api_spss_regression(req: RegressionRequest):
             model_type=req.model_type,
             alpha=req.alpha,
         )
+    except ConcurrentScanError as exc:
+        raise HTTPException(status_code=503, detail=str(exc), headers={"Retry-After": "1"}) from exc
     except ValueError as exc:
         raise _client_error(exc) from exc
     summary = NarrativeBuilder.generate_regression_narrative(res)
