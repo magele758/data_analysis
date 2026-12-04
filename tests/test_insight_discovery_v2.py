@@ -830,3 +830,111 @@ def test_discover_report_blocks_external_file_replacement_scan(tmp_path):
             discover_report(sid, str(csv_file))
     finally:
         mgr.drop_session(sid)
+
+
+def _report_frame(extra=None):
+    cols = {
+        "amount": [float(i) for i in range(1, 13)],
+        "order_date": [dt.date(2024, 1, 1) + dt.timedelta(days=30 * i) for i in range(12)],
+    }
+    cols.update(extra or {})
+    return pa.table(cols)
+
+
+def test_discover_report_sandboxes_sql_views_external_rejected_memory_allowed(tmp_path):
+    csv_file = tmp_path / "ext_secret.csv"
+    csv_file.write_text("amount,order_date\n1,2024-01-01\n2,2024-02-01\n", encoding="utf-8")
+    sid = "p1a_fix_views"
+    sess = _session(sid)
+    sess.register_dataset("t", _report_frame())
+    con = sess.get_duckdb_conn()
+    con.execute(f"CREATE VIEW ext_v AS SELECT * FROM read_csv_auto('{csv_file.as_posix()}')")
+    con.execute("CREATE TEMP VIEW mem_v AS SELECT * FROM t")
+    with pytest.raises(ValueError, match="数据表不存在"):
+        discover_report(sid, "ext_v")
+    resp = client.post("/api/v1/reports/discover", json={"session_id": sid, "dataset_name": "EXT_V"})
+    assert resp.status_code == 400, resp.text
+    assert "ext_secret" not in resp.text
+    ok = client.post("/api/v1/reports/discover", json={"session_id": sid, "dataset_name": "mem_v"})
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["suggestions"]["metric"] == "amount"
+
+
+@pytest.mark.parametrize("name,values", [
+    ("all_inf", [float("inf")] * 12),
+    ("all_nan", [float("nan")] * 12),
+    ("pm_max", [1e308, -1e308] * 6),
+    ("const_max", [1e308] * 12),
+])
+def test_rest_mad_discover_survives_pre_eda_overflow(name, values):
+    sid = f"p1a_fix_mad_{name}"
+    _session(sid).register_dataset(name, pa.table({
+        "x": values,
+        "g": [["a", "b", "c"][i % 3] for i in range(12)],
+        "d": [dt.date(2024, 1, 1) + dt.timedelta(days=i) for i in range(12)],
+    }))
+    resp = client.post("/api/v1/insights/discover", json={"session_id": sid, "dataset_name": name, "outlier_method": "mad"})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    json.dumps(body, allow_nan=False)
+    assert body["dataset_name"] == name
+
+
+def test_discover_insights_missing_table_still_raises_catalog_error():
+    import duckdb
+
+    sid = "p1a_fix_mad_missing"
+    _session(sid)
+    with pytest.raises((duckdb.CatalogException, ValueError)):
+        discover_insights(sid, "nope", outlier_method="mad")
+
+
+@pytest.mark.parametrize("hook", ["_describe", "_profile_columns"])
+def test_discover_report_single_snapshot_under_concurrent_reregistration(hook):
+    import threading
+    import app.operators.business_report as br
+
+    sid = f"p1a_fix_snapshot_{hook}"
+    sess = _session(sid)
+    sess.register_dataset("t", _report_frame({"qty": [float(i) for i in range(12)]}))
+    other = pa.table({"brand_new": [1.0, 2.0, 3.0], "brand_date": [dt.date(2025, 1, 1)] * 3})
+    errors, threads = [], []
+    real = getattr(br, hook)
+
+    def swap():
+        try:
+            sess.register_dataset("t", other)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(repr(exc))
+
+    def wrapped(*args, **kwargs):
+        out = real(*args, **kwargs)
+        th = threading.Thread(target=swap)
+        th.start()
+        threads.append(th)
+        return out
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(br, hook, wrapped)
+    try:
+        rep = discover_report(sid, "t")
+    finally:
+        mp.undo()
+        for th in threads:
+            th.join(30)
+    assert not errors, errors
+    cols = [c["column"] for c in rep["metric_candidates"]]
+    assert [r["column_name"] for r in rep["columns"]] == ["amount", "order_date", "qty"]
+    assert {"amount", "qty"} <= set(cols) and "brand_new" not in cols
+    assert rep["suggestions"]["time_column"] == "order_date" and rep["periods"] is not None
+
+
+def test_discover_report_case_variant_reregistration_uses_latest():
+    sid = "p1a_fix_case_latest"
+    sess = _session(sid)
+    sess.register_dataset("Sales", _report_frame({"v1": [1.0] * 12}))
+    sess.register_dataset("sales", _report_frame({"v2": [1.0] * 12}))
+    sess.register_dataset("Sales", _report_frame({"v3": [1.0] * 12}))
+    for name in ("Sales", "sales", "SALES"):
+        rep = discover_report(sid, name)
+        assert [c["column_name"] for c in rep["columns"]] == ["amount", "order_date", "v3"], name

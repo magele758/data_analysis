@@ -16,9 +16,13 @@ keyword bias, not full NLU.
 """
 
 import copy
+import math
 import re
 from typing import Any, Dict, List, Optional
 
+import duckdb
+
+from app.cluster.session_manager import SessionManager
 from app.copilot.llm_ranker import rank_insights
 from app.operators.eda import run_eda_profile
 from app.operators.correlation import run_correlation_analysis
@@ -27,6 +31,7 @@ from app.operators.insights.trends import detect_trends
 from app.operators.insights.dominance import detect_dominance
 from app.engine.evidence import structured_evidence
 from app.engine.schema_infer import SemanticType
+from app.engine.sql_guard import safe_table_ref
 
 # Bound the fan-out so discovery stays fast on wide tables.
 _MAX_MEASURES = 5
@@ -93,6 +98,46 @@ def _baseline_text(r: Dict[str, Any], method: str) -> str:
     return f"均值 {r.get('baseline_mean')}, 标准差 {r.get('baseline_std')}"
 
 
+_NUMERIC_TYPE = re.compile(r"^(U?(TINY|SMALL|BIG|HUGE)?INT(EGER)?|DOUBLE|FLOAT\d*|REAL|DECIMAL(\(.*\))?|NUMERIC(\(.*\))?)$")
+
+
+def _fallback_profile(session_id: str, dataset_name: str) -> Dict[str, Any]:
+    """Role-only profile from DESCRIBE + COUNT(*). Never runs STDDEV_SAMP/SKEWNESS, which DuckDB
+    rejects on all-Inf/NaN or +-1e308 columns, so MAD can still apply its own finite filtering."""
+    sess = SessionManager().get_session(session_id)
+    if not sess:
+        raise ValueError(f"Session '{session_id}' not found")
+    con = sess.get_duckdb_conn()
+    ref = safe_table_ref(dataset_name)
+    with sess._lock:
+        described = con.execute(f"DESCRIBE {ref}").fetchall()
+        total = int(con.execute(f"SELECT COUNT(*) FROM {ref}").fetchone()[0] or 0)
+    columns: Dict[str, Any] = {}
+    for row in described:
+        name, ctype = str(row[0]), str(row[1]).upper()
+        if _NUMERIC_TYPE.match(ctype):
+            role = SemanticType.MEASURE.value
+        elif ctype.startswith(("DATE", "TIMESTAMP", "TIME")):
+            role = SemanticType.DIMENSION_TEMPORAL.value
+        elif ctype.startswith(("VARCHAR", "CHAR", "TEXT", "STRING")):
+            role = SemanticType.DIMENSION_CATEGORICAL.value
+        else:
+            continue
+        columns[name] = {"column_name": name, "physical_type": ctype, "semantic_type": role}
+    return {"dataset_name": dataset_name, "total_rows": total, "columns": columns, "profile_fallback": True}
+
+
+def _sanitize_json(value: Any) -> Any:
+    """Recursively replace non-finite floats with None so the payload is strict JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(v) for v in value]
+    return value
+
+
 def discover_insights(
     session_id: str,
     dataset_name: str,
@@ -106,7 +151,15 @@ def discover_insights(
     """Run intent-biased Analysis Actions and assemble insights + graph + story."""
     if outlier_method not in _OUTLIER_METHODS:
         raise ValueError(f"outlier_method must be one of {list(_OUTLIER_METHODS)}, got {outlier_method!r}")
-    profile = run_eda_profile(session_id, dataset_name)
+    caveats: List[Dict[str, Any]] = []
+    try:
+        profile = run_eda_profile(session_id, dataset_name)
+    except (ValueError, duckdb.CatalogException):
+        raise
+    except duckdb.Error as exc:
+        # Numeric overflow in EDA moments must not block outlier detection (e.g. MAD on 1e308 / Inf).
+        caveats.append({"action": "eda_profile", "column": None, "error": str(exc)})
+        profile = _fallback_profile(session_id, dataset_name)
     measures, dims_cat, dims_time = _roles(profile)
     if target_metric and target_metric not in measures:
         measures = [target_metric] + measures
@@ -115,7 +168,6 @@ def discover_insights(
     actions = _intent_actions(intent)
 
     insights: List[Dict[str, Any]] = []
-    caveats: List[Dict[str, Any]] = []
     v2_ctx: Dict[str, Any] = {}
     n = 0
 
@@ -211,7 +263,7 @@ def discover_insights(
     graph = _build_graph(insights)
     narrative = _build_narrative(dataset_name, profile, insights, graph, intent, next_actions)
 
-    return {
+    return _sanitize_json({
         "dataset_name": dataset_name,
         "intent": intent,
         "actions_run": sorted(actions),
@@ -223,7 +275,7 @@ def discover_insights(
         "caveats": caveats,
         "ranking_method": rank_meta["ranking_method"],
         "ranking_caveat": rank_meta["caveat"],
-    }
+    })
 
 
 def _evidence_v2(session_id, dataset_name, insight, src, params, tcol, profile) -> Dict[str, Any]:

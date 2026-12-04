@@ -5,6 +5,7 @@ identifiers, bind/escape literals, and use the existing read-only SQL operator.
 """
 import json
 import re
+from contextlib import ExitStack, contextmanager
 import duckdb
 from app.cluster.session_manager import SessionManager
 
@@ -31,63 +32,96 @@ def _ascii_lower(name: str) -> str:
 
 
 def _find_dataset(sess, table):
+    """Latest registration among all ASCII-case-variant keys. A dict keeps the original insertion
+    slot when `Sales` is re-registered after `sales`, so recency comes from loaded_at, not order."""
     target = _ascii_lower(table)
-    # Reverse order: latest registration wins, matching DuckDB overwrite semantics.
-    for key, meta in reversed(list(sess.datasets.items())):
-        if _ascii_lower(key) == target:
-            return meta
-    return None
+    best, best_rank = None, None
+    for idx, (key, meta) in enumerate(sess.datasets.items()):
+        if _ascii_lower(key) != target:
+            continue
+        rank = (getattr(meta, 'loaded_at', 0.0), idx)
+        if best_rank is None or rank >= best_rank:
+            best, best_rank = meta, rank
+    return best
 
 
-def _in_session_catalog(cur, table: str) -> bool:
-    target = _ascii_lower(table)
-    for query in (
-        "SELECT table_name FROM duckdb_tables() WHERE NOT internal",
-        "SELECT view_name FROM duckdb_views() WHERE NOT internal",
-    ):
-        for (name,) in cur.execute(query).fetchall():
-            if _ascii_lower(str(name)) == target:
-                return True
-    return False
+_MISSING = "数据表不存在或会话已失效，请重新导入"
 
 
-def _cursor_query(session_id, dataset_name, sql):
-    """Read-only metadata/profile query on an independent cursor.
+def _rows(cur, sql):
+    res = cur.execute(sql)
+    names = [d[0] for d in res.description]
+    return [dict(zip(names, row)) for row in res.fetchall()]
 
-    Never goes through run_duckdb_sql: that path sets enable_external_access=false, which cannot be
-    restored on DuckDB 1.5.5. Only resolves objects already registered in the session so DuckDB
-    cannot fall back to external file replacement scans.
+
+@contextmanager
+def _bound_object(session_id, table):
+    """Resolve `table` once and yield (run, canonical_name); `run(sql)` returns list-of-dict rows.
+
+    - Arrow dataset: registered on an independent cursor (pure memory, zero-copy), session lock held.
+    - SQL view (incl. views over external CSV/Parquet): lock released, queries go through run_duckdb_sql
+      (enable_external_access=false). Never run on a cursor that still allows external access.
+    - Temporary base table: executed on the session connection (cursors cannot see temp objects).
+    - Persistent base table: independent cursor.
+    - Anything else (file paths, unknown names): ValueError before any SQL touches the name.
+    For every lock-holding branch all queries of the with-body share one atomic snapshot.
     """
+    if not isinstance(table, str) or not table.strip():
+        raise ValueError(_MISSING)
     sess = SessionManager().get_session(session_id)
     if not sess:
         raise ValueError('session not found')
     con = sess.get_duckdb_conn()
-    with sess._lock:
+    target = _ascii_lower(table)
+    with ExitStack() as stack:
+        stack.enter_context(sess._lock)  # non-reentrant: never call _query while held
+        meta = _find_dataset(sess, table)
+        if meta is not None:
+            cur = con.cursor()
+            stack.callback(cur.close)
+            cur.register(meta.name, meta.table)
+            yield (lambda sql: _rows(cur, sql)), meta.name
+            return
+        views = {_ascii_lower(str(r[0])) for r in con.execute("SELECT view_name FROM duckdb_views() WHERE NOT internal").fetchall()}
+        if target in views:
+            stack.close()
+            yield (lambda sql: _query(session_id, sql, limit=10 ** 6)), table
+            return
+        tables = {_ascii_lower(str(r[0])): bool(r[1]) for r in con.execute("SELECT table_name, temporary FROM duckdb_tables() WHERE NOT internal").fetchall()}
+        if target not in tables:
+            raise ValueError(_MISSING)
+        if tables[target]:
+            yield (lambda sql: _rows(con, sql)), table
+            return
         cur = con.cursor()
-        try:
-            # Arrow datasets are connection-local views: re-register zero-copy on this cursor.
-            meta = _find_dataset(sess, dataset_name)
-            if meta is not None:
-                cur.register(meta.name, meta.table)
-            elif not _in_session_catalog(cur, dataset_name):
-                raise ValueError("数据表不存在或会话已失效，请重新导入")
-            res = cur.execute(sql)
-            names = [d[0] for d in res.description]
-            return [dict(zip(names, row)) for row in res.fetchall()]
-        finally:
-            cur.close()
+        stack.callback(cur.close)
+        yield (lambda sql: _rows(cur, sql)), table
+
+
+def _check_reserved(schema):
+    if any(r['column_name'] in ('__date', '__metric') for r in schema):
+        raise ValueError('请先重命名保留字段 __date / __metric')
+
+
+def _describe(run, safe):
+    try:
+        schema = run(f'DESCRIBE {safe}')
+    except Exception as exc:
+        raise ValueError(_MISSING) from exc
+    _check_reserved(schema)
+    return schema
 
 
 def _schema(session_id, table):
     if not isinstance(table, str) or not table.strip():
-        raise ValueError('数据表不存在或会话已失效，请重新导入')
+        raise ValueError(_MISSING)
     safe = quote(table)
     try:
-        schema = _cursor_query(session_id, table, f'DESCRIBE {safe}')
+        with _bound_object(session_id, table) as (run, _):
+            schema = run(f'DESCRIBE {safe}')
     except Exception as exc:
-        raise ValueError('数据表不存在或会话已失效，请重新导入') from exc
-    if any(r['column_name'] in ('__date','__metric') for r in schema):
-        raise ValueError('请先重命名保留字段 __date / __metric')
+        raise ValueError(_MISSING) from exc
+    _check_reserved(schema)
     return safe, schema
 
 
@@ -139,11 +173,11 @@ def _candidate_columns(schema):
     return numeric + temporal + text
 
 
-def _profile_columns(session_id, dataset_name, table, schema):
+def _profile_columns(run, table, schema):
     """Profile every numeric and potential time column. Batch only when the candidate set itself exceeds 200."""
     cols = _candidate_columns(schema)
     if not cols:
-        return _cursor_query(session_id, dataset_name, f'SELECT COUNT(*) AS total_rows FROM {table}')[0], []
+        return run(f'SELECT COUNT(*) AS total_rows FROM {table}')[0], []
     stats = {}
     for start in range(0, len(cols), MAX_PROFILED_COLUMNS):
         batch = cols[start:start + MAX_PROFILED_COLUMNS]
@@ -156,7 +190,7 @@ def _profile_columns(session_id, dataset_name, table, schema):
             parts.append(f'COUNT(DISTINCT {q}) AS d{i}')
             if _is_native_time(ctype) or _is_text_type(ctype):
                 parts.append(f'COUNT(TRY_CAST({q} AS DATE)) AS p{i}')
-        stats.update(_cursor_query(session_id, dataset_name, f"SELECT {', '.join(parts)} FROM {table}")[0])
+        stats.update(run(f"SELECT {', '.join(parts)} FROM {table}")[0])
     return stats, cols
 
 
@@ -245,17 +279,32 @@ def _context_hints(session_id, dataset_name):
     return hints
 
 
+def _suggest_time(time_candidates):
+    parseable = [c for c in time_candidates if (c.get('parseable_dates') or 0) > 0]
+    return parseable[0]['column'] if parseable else None
+
+
 def discover_report(session_id, dataset_name, grain='month'):
     if grain not in ('day','week','month','quarter','year'):
         raise ValueError('未知时间粒度')
-    table, schema = _schema(session_id, dataset_name)
+    if not isinstance(dataset_name, str) or not dataset_name.strip():
+        raise ValueError(_MISSING)
+    table = quote(dataset_name)
+    # One bound snapshot for DESCRIBE, profiling and periods: a concurrent re-registration of the
+    # same name cannot change the schema between steps.
+    with _bound_object(session_id, dataset_name) as (run, canonical):
+        schema = _describe(run, table)
+        stats, profiled = _profile_columns(run, table, schema)
+        metric_candidates, time_candidates = _rank_candidates(schema, stats, profiled)
+        suggested_time = _suggest_time(time_candidates)
+        periods = None
+        if suggested_time:
+            col = quote(suggested_time)
+            periods = run(f"""WITH x AS (SELECT DATE_TRUNC('{grain}',MAX(TRY_CAST({col} AS DATE))) AS d FROM {table})
+              SELECT CAST(d-INTERVAL '1 {grain}' AS DATE) AS base_start,CAST(d AS DATE) AS base_end,
+              CAST(d AS DATE) AS current_start,CAST(d+INTERVAL '1 {grain}' AS DATE) AS current_end FROM x""")[0]
     names = [r['column_name'] for r in schema]
-    sess = SessionManager().get_session(session_id)
-    meta = _find_dataset(sess, dataset_name) if sess else None
-    canonical = meta.name if meta is not None else dataset_name
     numeric = [r['column_name'] for r in schema if any(t in r['column_type'] for t in ('INT','DOUBLE','FLOAT','DECIMAL','REAL'))]
-    stats, profiled = _profile_columns(session_id, dataset_name, table, schema)
-    metric_candidates, time_candidates = _rank_candidates(schema, stats, profiled)
     usable = [c for c in metric_candidates if not c['excluded_as_id']]
     aliases = {'metric':_METRIC_ALIASES, 'time_column':_TIME_ALIASES,
         'product':['product_id','sku','商品编号','商品','产品'], 'quantity':['quantity','qty','数量','销量'],
@@ -265,14 +314,7 @@ def discover_report(session_id, dataset_name, grain='month'):
     suggestions={k:next((n for a in values for n in names if n.lower()==a.lower()),None) for k,values in aliases.items()}
     # Alias hits only add score inside _rank_candidates. They must not override excluded_as_id or an unparseable name.
     suggestions['metric'] = usable[0]['column'] if usable else None
-    parseable_time = [c for c in time_candidates if (c.get('parseable_dates') or 0) > 0]
-    suggestions['time_column'] = parseable_time[0]['column'] if parseable_time else None
-    periods=None
-    if suggestions['time_column']:
-        col=quote(suggestions['time_column'])
-        periods=_cursor_query(session_id,dataset_name,f"""WITH x AS (SELECT DATE_TRUNC('{grain}',MAX(TRY_CAST({col} AS DATE))) AS d FROM {table})
-          SELECT CAST(d-INTERVAL '1 {grain}' AS DATE) AS base_start,CAST(d AS DATE) AS base_end,
-          CAST(d AS DATE) AS current_start,CAST(d+INTERVAL '1 {grain}' AS DATE) AS current_end FROM x""")[0]
+    suggestions['time_column'] = suggested_time
     return {'columns':schema,'numeric_columns':numeric,'suggestions':suggestions,'periods':periods,
         'metric_candidates':metric_candidates,'time_candidates':time_candidates,
         'endorsement':_endorsement(session_id,canonical),'context_hints':_context_hints(session_id,canonical),
