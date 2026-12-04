@@ -28,14 +28,9 @@ def _json_num(value, digits: int) -> Optional[float]:
     number = float(value)
     if not np.isfinite(number):
         return None
+    if number != 0.0 and abs(number) < 10 ** (-digits):
+        return number  # keep full float precision; round() would erase real tiny magnitudes
     return round(number, digits)
-
-def _json_small(value: Optional[float], digits: int = 6) -> Optional[float]:
-    """_json_num, but tiny non-zero magnitudes keep 12 significant digits instead of rounding to 0."""
-    number = _json_num(value, digits)
-    if number == 0.0 and value is not None and float(value) != 0.0:
-        return float(f"{float(value):.12g}")
-    return number
 
 
 def detect_outliers(
@@ -154,36 +149,48 @@ def detect_outliers(
                     outlier_rows.append(_item(int(pos), anomaly_score="High"))
 
             else:  # mad
-                # Modified z-score (Iglewicz-Hoaglin): 0.6745 * (x - median) / MAD. Work on quarter
-                # differences x/4 - med/4 of the unscaled values: |q| <= DBL_MAX/2 (no overflow) and
-                # no power-of-two scaling, so tiny values never underflow to 0.
+                # Modified z-score (Iglewicz-Hoaglin): 0.6745 * (x - median) / MAD. For |median| <= 1e150
+                # the plain difference neither overflows nor underflows (exact down to 5e-324). Beyond
+                # that, quarter differences x/4 - med/4 stay below DBL_MAX/2.
                 med = _safe_median(finite_vals)
-                q_diff = finite_vals * 0.25 - med * 0.25
-                q_mad = float(_safe_median(np.abs(q_diff)))
-                if q_mad == 0.0 or not np.isfinite(q_mad):
+                if abs(med) <= 1e150:
+                    diff = finite_vals - med
+                    mad_val = float(_safe_median(np.abs(diff)))
+                    is_zero = mad_val == 0.0
+                    mad_ok = np.isfinite(mad_val)
+                    scale_back = 1.0
+                    mad_div = mad_val
+                else:
+                    diff = finite_vals * 0.25 - med * 0.25
+                    q_mad = float(_safe_median(np.abs(diff)))
+                    is_zero = q_mad == 0.0
+                    mad_ok = np.isfinite(q_mad)
+                    scale_back = 4.0
+                    mad_div = q_mad
+                    mad_val = _unscale(q_mad, 4.0)
+                if is_zero or not mad_ok:
                     extra_caveats.append(
                         "MAD outlier detection is not evaluable: MAD=0 (constant column or >=50% identical values); 不可评估, outlier_count=0 does not mean the column is clean. Try method='iqr' or 'z_score'."
                     )
                     std_v = None
                     extra = {"evaluable": False, "baseline_median": _json_num(med, 6), "baseline_mad": 0.0}
                 else:
-                    abs_q = np.abs(q_diff)
-                    mod_z = 0.6744897501960817 * q_diff / q_mad  # may be +-inf on extreme ranges; only compared
+                    abs_diff = np.abs(diff)
+                    mod_z = 0.6744897501960817 * diff / mad_div  # may be +-inf on extreme ranges; only compared
                     abs_z = np.abs(mod_z)
                     hit = np.flatnonzero(abs_z >= threshold)
-                    order = hit[np.argsort(-abs_q[hit], kind="mergesort")]
+                    order = hit[np.argsort(-abs_diff[hit], kind="mergesort")]
                     population_count = int(hit.size)
                     for pos in order[:top_k]:
-                        dev = _unscale(q_diff[pos], 4.0)
+                        dev = _unscale(diff[pos], scale_back)
                         outlier_rows.append(_item(
                             int(pos),
                             modified_z_score=_json_num(mod_z[pos], 2),
                             deviation_from_median=_json_num(dev, 2),
                         ))
-                    mad_v = _unscale(q_mad, 4.0)
-                    if mad_v is None:
+                    if mad_val is None:
                         extra_caveats.append("baseline_mad overflows float64 and is reported as null.")
-                    extra = {"evaluable": True, "baseline_median": _json_num(med, 6), "baseline_mad": _json_small(mad_v)}
+                    extra = {"evaluable": True, "baseline_median": _json_num(med, 6), "baseline_mad": _json_num(mad_val, 6)}
                     extra_caveats.append("MAD uses modified z-score 0.6745*|x-median|/MAD; robust to heavy tails.")
 
     return {

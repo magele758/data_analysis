@@ -26,31 +26,43 @@ def _query(session_id, sql, limit=2500):
     return run_duckdb_sql(session_id, sql, limit=limit, governed=True, endorsed_only=False, record_trail=False)['data']
 
 
+def _find_dataset(sess, table):
+    meta = sess.datasets.get(table)
+    if meta is None:
+        meta = next((m for k, m in sess.datasets.items() if k.lower() == table.lower()), None)
+    return meta
+
+
+def _cursor_query(session_id, dataset_name, sql):
+    """Read-only metadata/profile query on an independent cursor.
+
+    Never goes through run_duckdb_sql: that path sets enable_external_access=false, which cannot be
+    restored on DuckDB 1.5.5. SQL here is built internally from schema-validated, quoted identifiers.
+    """
+    sess = SessionManager().get_session(session_id)
+    if not sess:
+        raise ValueError('session not found')
+    con = sess.get_duckdb_conn()
+    with sess._lock:
+        cur = con.cursor()
+        try:
+            # Arrow datasets are connection-local views: re-register zero-copy on this cursor.
+            meta = _find_dataset(sess, dataset_name)
+            if meta is not None:
+                cur.register(meta.name, meta.table)
+            res = cur.execute(sql)
+            names = [d[0] for d in res.description]
+            return [dict(zip(names, row)) for row in res.fetchall()]
+        finally:
+            cur.close()
+
+
 def _schema(session_id, table):
     if not isinstance(table, str) or not table.strip():
         raise ValueError('数据表不存在或会话已失效，请重新导入')
     safe = quote(table)
     try:
-        sess = SessionManager().get_session(session_id)
-        if not sess:
-            raise ValueError('session not found')
-        # run_duckdb_sql would cap DESCRIBE rows at 2500 columns. Use an independent cursor so
-        # unlocked operators on the shared connection cannot clobber this result set. DESCRIBE
-        # reads in-memory catalog metadata only; never touch enable_external_access (irreversible).
-        con = sess.get_duckdb_conn()
-        with sess._lock:
-            cur = con.cursor()
-            try:
-                # Arrow datasets are connection-local views: re-register the same table (zero-copy)
-                # on this cursor so it resolves the name without touching the shared connection.
-                meta = sess.datasets.get(table)
-                if meta is not None:
-                    cur.register(table, meta.table)
-                res = cur.execute(f'DESCRIBE {safe}')
-                names = [d[0] for d in res.description]
-                schema = [dict(zip(names, row)) for row in res.fetchall()]
-            finally:
-                cur.close()
+        schema = _cursor_query(session_id, table, f'DESCRIBE {safe}')
     except Exception as exc:
         raise ValueError('数据表不存在或会话已失效，请重新导入') from exc
     if any(r['column_name'] in ('__date','__metric') for r in schema):
@@ -106,11 +118,11 @@ def _candidate_columns(schema):
     return numeric + temporal + text
 
 
-def _profile_columns(session_id, table, schema):
+def _profile_columns(session_id, dataset_name, table, schema):
     """Profile every numeric and potential time column. Batch only when the candidate set itself exceeds 200."""
     cols = _candidate_columns(schema)
     if not cols:
-        return _query(session_id, f'SELECT COUNT(*) AS total_rows FROM {table}')[0], []
+        return _cursor_query(session_id, dataset_name, f'SELECT COUNT(*) AS total_rows FROM {table}')[0], []
     stats = {}
     for start in range(0, len(cols), MAX_PROFILED_COLUMNS):
         batch = cols[start:start + MAX_PROFILED_COLUMNS]
@@ -123,7 +135,7 @@ def _profile_columns(session_id, table, schema):
             parts.append(f'COUNT(DISTINCT {q}) AS d{i}')
             if _is_native_time(ctype) or _is_text_type(ctype):
                 parts.append(f'COUNT(TRY_CAST({q} AS DATE)) AS p{i}')
-        stats.update(_query(session_id, f"SELECT {', '.join(parts)} FROM {table}")[0])
+        stats.update(_cursor_query(session_id, dataset_name, f"SELECT {', '.join(parts)} FROM {table}")[0])
     return stats, cols
 
 
@@ -217,8 +229,11 @@ def discover_report(session_id, dataset_name, grain='month'):
         raise ValueError('未知时间粒度')
     table, schema = _schema(session_id, dataset_name)
     names = [r['column_name'] for r in schema]
+    sess = SessionManager().get_session(session_id)
+    meta = _find_dataset(sess, dataset_name) if sess else None
+    canonical = meta.name if meta is not None else dataset_name
     numeric = [r['column_name'] for r in schema if any(t in r['column_type'] for t in ('INT','DOUBLE','FLOAT','DECIMAL','REAL'))]
-    stats, profiled = _profile_columns(session_id, table, schema)
+    stats, profiled = _profile_columns(session_id, dataset_name, table, schema)
     metric_candidates, time_candidates = _rank_candidates(schema, stats, profiled)
     usable = [c for c in metric_candidates if not c['excluded_as_id']]
     aliases = {'metric':_METRIC_ALIASES, 'time_column':_TIME_ALIASES,
@@ -234,12 +249,12 @@ def discover_report(session_id, dataset_name, grain='month'):
     periods=None
     if suggestions['time_column']:
         col=quote(suggestions['time_column'])
-        periods=_query(session_id,f"""WITH x AS (SELECT DATE_TRUNC('{grain}',MAX(TRY_CAST({col} AS DATE))) AS d FROM {table})
+        periods=_cursor_query(session_id,dataset_name,f"""WITH x AS (SELECT DATE_TRUNC('{grain}',MAX(TRY_CAST({col} AS DATE))) AS d FROM {table})
           SELECT CAST(d-INTERVAL '1 {grain}' AS DATE) AS base_start,CAST(d AS DATE) AS base_end,
           CAST(d AS DATE) AS current_start,CAST(d+INTERVAL '1 {grain}' AS DATE) AS current_end FROM x""")[0]
     return {'columns':schema,'numeric_columns':numeric,'suggestions':suggestions,'periods':periods,
         'metric_candidates':metric_candidates,'time_candidates':time_candidates,
-        'endorsement':_endorsement(session_id,dataset_name),'context_hints':_context_hints(session_id,dataset_name),
+        'endorsement':_endorsement(session_id,canonical),'context_hints':_context_hints(session_id,canonical),
         'notice':'字段匹配只是候选，请确认业务含义；疑似ID/编号列已排除出首选指标。默认比较最新有记录期间与前一期；最新期间可能不完整。'
                  'generate_business_report 的报告指标按 SUM 计算，只适用于可加流量（sum）。'
                  '余额（closing_balance）与去重人数（distinct_count）不可相加分解，应走 compare_metric，不要使用 decompose_change。'

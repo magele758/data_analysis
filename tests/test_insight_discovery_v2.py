@@ -775,3 +775,45 @@ def test_schema_concurrent_with_run_duckdb_sql_never_loses_result_set():
     for t in threads:
         t.join(60)
     assert not errors, errors[:3]
+
+
+def test_discover_report_keeps_external_access_enabled_full_flow():
+    sid = "p1a_r5_external_access"
+    sess = _session(sid)
+    sess.register_dataset("t", pa.table({
+        "amount": [float(i) for i in range(1, 13)],
+        "order_date": [dt.date(2024, 1, 1) + dt.timedelta(days=30 * i) for i in range(12)],
+    }))
+    con = sess.get_duckdb_conn()
+    rep = discover_report(sid, "t")
+    assert rep["periods"] is not None and rep["suggestions"]["time_column"] == "order_date"
+    assert con.execute("SELECT current_setting('enable_external_access')").fetchone()[0] is True
+
+
+def test_discover_report_table_name_is_case_insensitive_via_rest():
+    sid = "p1a_r5_case"
+    _session(sid).register_dataset("Sales", pa.table({
+        "amount": [float(i) for i in range(1, 13)],
+        "order_date": [dt.date(2024, 1, 1) + dt.timedelta(days=30 * i) for i in range(12)],
+    }))
+    resp = client.post("/api/v1/reports/discover", json={"session_id": sid, "dataset_name": "sales"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["suggestions"]["metric"] == "amount"
+    assert any(c["column"] == "amount" for c in resp.json()["metric_candidates"])
+
+
+def test_mad_subnormal_and_tiny_baselines_are_preserved():
+    sid = "p1a_r5_mad_tiny"
+    u = float(np.nextafter(0.0, 1.0))
+    _session(sid).register_dataset("sub", pa.table({"x": [u, u, 2 * u, 2 * u, 1e308]}))
+    res = detect_outliers(sid, "sub", "x", method="mad")
+    assert res["evaluable"] is True and res["outlier_count"] == 1
+    assert res["outliers"][0]["value"] == 1e308
+    assert res["baseline_median"] == 2 * u and res["baseline_mad"] == u
+    _assert_json_safe(res)
+
+    _session(sid).register_dataset("tiny", pa.table({"x": [1e-200, 1e-200, 2e-200, 2e-200, 1e308]}))
+    res = detect_outliers(sid, "tiny", "x", method="mad")
+    assert res["evaluable"] is True and res["outlier_count"] == 1
+    assert res["baseline_median"] == 2e-200 and res["baseline_mad"] == 1e-200
+    _assert_json_safe(res)
