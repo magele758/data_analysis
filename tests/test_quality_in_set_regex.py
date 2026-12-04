@@ -1086,3 +1086,93 @@ def test_float32_single_rounding_over_rest():
     assert [r["unexpected_count"] for r in response.json()["assertion_results"]] == [0, 1, 0, 1]
     report, _text = _mcp_report(session_id, "q_f32", rules)
     assert [r["unexpected_count"] for r in report["assertion_results"]] == [0, 1, 0, 1]
+
+
+# ---------------- focused fix: regex rejects non-scalar columns ----------------
+
+SECRET_FIELD = "secret_field_canary"
+SECRET_LABEL = "secret_label_canary"
+
+
+def _regex_suite_rules(*columns):
+    return [{"type": "regex", "column": c, "pattern": ".*"} for c in columns] + [
+        {"type": "row_count", "min_rows": 1, "max_rows": 1},
+    ]
+
+
+def _non_scalar_session(session_id):
+    con = SessionManager().get_or_create_session(session_id).get_duckdb_conn()
+    con.execute(f"CREATE OR REPLACE TABLE q_rx (s STRUCT({SECRET_FIELD} VARCHAR), "
+                f"e ENUM('{SECRET_LABEL}', 'other')[], n VARCHAR)")
+    con.execute(f"INSERT INTO q_rx VALUES ({{'{SECRET_FIELD}': 'v'}}, ['{SECRET_LABEL}'], 'x')")
+    return "q_rx"
+
+
+def _assert_regex_rejected(results, kinds):
+    for row, kind in zip(results, kinds):
+        assert row["passed"] is False
+        assert row["message"] == f"regex only supports scalar columns; got non-scalar column type {kind}"
+    assert results[len(kinds)]["passed"] is True  # row_count sibling still evaluated
+
+
+def test_regex_non_scalar_columns_fail_one_rule_over_rest_and_mcp_client():
+    table = _non_scalar_session("p2c_rx_nonscalar")
+    rules = _regex_suite_rules("s", "e")
+    response = _post_quality("p2c_rx_nonscalar", table, rules)
+    assert response.status_code == 200
+    for secret in (SECRET_FIELD, SECRET_LABEL):
+        assert secret not in response.text
+    _assert_regex_rejected(response.json()["assertion_results"], ["STRUCT", "ENUM[]"])
+    report, text = _mcp_report("p2c_rx_nonscalar", table, rules)
+    for secret in (SECRET_FIELD, SECRET_LABEL):
+        assert secret not in text
+    _assert_regex_rejected(report["assertion_results"], ["STRUCT", "ENUM[]"])
+
+
+def test_regex_scalar_column_still_works_beside_non_scalar():
+    table = _non_scalar_session("p2c_rx_scalar")
+    res = _post_quality("p2c_rx_scalar", table, [
+        {"type": "regex", "column": "s", "pattern": ".*"},
+        {"type": "regex", "column": "n", "pattern": "^x$"},
+    ]).json()["assertion_results"]
+    assert [r["passed"] for r in res] == [False, True]
+
+
+def test_stdio_regex_non_scalar_columns_keep_stdout_pure_json_rpc(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "stdio_rx.parquet"
+    pq.write_table(pa.table({
+        "s": pa.array([{SECRET_FIELD: "v"}]),
+        "l": pa.array([[SECRET_LABEL]]),
+    }), path)
+    session_id = "p2c_rx_stdio"
+
+    def call(req_id, name, arguments):
+        return {"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}}
+
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "rx-test", "version": "0"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        call(2, "import_excel_or_csv", {
+            "file_path": str(path), "dataset_name": "stdio_rx", "session_id": session_id}),
+        call(3, "assert_data_quality", {
+            "session_id": session_id, "table": "stdio_rx", "rules": _regex_suite_rules("s", "l")}),
+    ]
+    lines = _stdio_session(requests)
+    frames = [json.loads(line) for line in lines]  # any non-JSON line fails here
+    assert all(f.get("jsonrpc") == "2.0" for f in frames)
+    by_id = {f["id"]: f for f in frames if "id" in f}
+    assert {1, 2, 3} <= set(by_id)
+    for secret in (SECRET_FIELD, SECRET_LABEL):
+        assert secret not in "\n".join(lines)
+    body = json.loads(by_id[3]["result"]["content"][0]["text"])
+    assert body["status"] == "success"
+    results = body["quality_report"]["assertion_results"]
+    assert [r["passed"] for r in results] == [False, False, True]
+    assert results[0]["message"].endswith("column type STRUCT")
+    assert results[1]["message"].rsplit(" ", 1)[1].endswith("[]")

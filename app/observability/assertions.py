@@ -94,6 +94,15 @@ def _type_family(col_type: str) -> str:
     return "text"
 
 
+def _redacted_non_scalar_kind(col_type: str) -> str:
+    """Coarse type name for a non-scalar column; never echoes ENUM labels or STRUCT fields."""
+    stripped = col_type.strip()
+    base = stripped.upper().split("(", 1)[0].split("[", 1)[0].strip()
+    if stripped.endswith("]"):
+        return f"{base}[]"
+    return base if base in _COMPOSITE_BASES else "non_scalar"
+
+
 def _text_param(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -446,12 +455,7 @@ class DataQualityAssertions:
         cast_type = None
         if family == "non_scalar":
             # Never echo col_type: ENUM labels / STRUCT fields would leak cell-domain values.
-            stripped = col_type.strip()
-            base = stripped.upper().split("(", 1)[0].split("[", 1)[0].strip()
-            if stripped.endswith("]"):
-                kind = f"{base}[]"
-            else:
-                kind = base if base in _COMPOSITE_BASES else "non_scalar"
+            kind = _redacted_non_scalar_kind(col_type)
             raise ValueError(
                 f"in_set only supports scalar columns; got non-scalar column type {kind}"
             )
@@ -489,7 +493,12 @@ class DataQualityAssertions:
             con.execute("SELECT regexp_matches('', ?)", [pattern]).fetchone()
         except duckdb.Error as exc:
             raise ValueError(f"Invalid regex pattern: {exc}") from exc
-        DataQualityAssertions._require_column(column, columns, table)
+        _, col_type = DataQualityAssertions._require_column(column, columns, table)
+        if _type_family(col_type) == "non_scalar":
+            kind = _redacted_non_scalar_kind(col_type)
+            raise ValueError(
+                f"regex only supports scalar columns; got non-scalar column type {kind}"
+            )
         return col, pattern, DataQualityAssertions._allow_null_flag(allow_null)
 
     @staticmethod
