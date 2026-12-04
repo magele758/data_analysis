@@ -3,6 +3,9 @@
 // not break navigation.
 
 const SESSION_KEY = "das.session_id";
+const API_KEY_STORAGE = "das.api_key";
+const AUTH_401 = "需要 API Key（401）：请在顶栏输入 API Key 后重试";
+const AUTH_403 = "API Key 无效（403）：请检查顶栏输入的 API Key 是否正确";
 const MISSING_SECTION = "这一段还没装上";
 
 const scriptLoads = new Map();
@@ -70,6 +73,73 @@ function bindSession() {
   });
 }
 
+function apiKeyInput() {
+  return document.getElementById("api-key");
+}
+
+function readStoredApiKey() {
+  try {
+    return sessionStorage.getItem(API_KEY_STORAGE) || "";
+  } catch (err) {
+    return "";
+  }
+}
+
+function writeStoredApiKey(value) {
+  try {
+    sessionStorage.setItem(API_KEY_STORAGE, value);
+  } catch (err) {
+    /* private mode */
+  }
+}
+
+function apiKey() {
+  const input = apiKeyInput();
+  if (input && typeof input.value === "string") return input.value.trim();
+  return readStoredApiKey().trim();
+}
+
+function restoreApiKey() {
+  const input = apiKeyInput();
+  if (!input) return;
+  input.value = readStoredApiKey();
+}
+
+function bindApiKey() {
+  const input = apiKeyInput();
+  if (!input || typeof input.addEventListener !== "function") return;
+  const persist = () => writeStoredApiKey(String(input.value || "").trim());
+  input.addEventListener("input", persist);
+  input.addEventListener("change", persist);
+}
+
+function authHeaders(extra) {
+  const headers = {};
+  if (extra && typeof extra === "object") {
+    Object.keys(extra).forEach((key) => {
+      if (extra[key] !== undefined) headers[key] = extra[key];
+    });
+  }
+  const key = apiKey();
+  if (key) headers["X-API-Key"] = key;
+  return headers;
+}
+
+function publishDashboardAuth() {
+  try {
+    if (typeof window === "undefined") return;
+    window.DashboardAuth = { getApiKey: apiKey, authHeaders };
+  } catch (err) {
+    /* vm harness without window */
+  }
+}
+
+function authFailureMessage(status) {
+  if (status === 401) return AUTH_401;
+  if (status === 403) return AUTH_403;
+  return "";
+}
+
 function apiUrl(path) {
   if (typeof path !== "string" || !path) throw new Error("缺少 API 路径");
   if (/^[a-z]+:/i.test(path)) throw new Error("仅允许同源 /api/v1");
@@ -104,7 +174,7 @@ function readApiCall(first, second, third) {
 
 async function api(first, second, third) {
   const call = readApiCall(first, second, third);
-  const headers = { "Content-Type": "application/json" };
+  const headers = authHeaders({ "Content-Type": "application/json" });
   const init = { method: call.method, headers };
   if (call.body != null && call.method !== "GET" && call.method !== "HEAD") {
     if (typeof FormData !== "undefined" && call.body instanceof FormData) {
@@ -125,8 +195,15 @@ async function api(first, second, third) {
     }
   }
   if (!res.ok) {
-    const err = new Error(errorMessage(data, res.status));
+    const friendly = authFailureMessage(res.status);
+    const err = new Error(friendly || errorMessage(data, res.status));
+    err.status = res.status;
     err.detail = data && data.detail != null ? data.detail : err.message;
+    let requestId = data && data.request_id ? data.request_id : "";
+    if (!requestId && res.headers && typeof res.headers.get === "function") {
+      requestId = res.headers.get("X-Request-ID") || res.headers.get("x-request-id") || "";
+    }
+    if (requestId) err.request_id = requestId;
     throw err;
   }
   return data;
@@ -430,6 +507,7 @@ function makeCtx(view) {
     notify,
     render,
     view,
+    authHeaders,
   };
 }
 
@@ -692,6 +770,9 @@ function returnToCover() {
 function init() {
   restoreSession();
   bindSession();
+  restoreApiKey();
+  bindApiKey();
+  publishDashboardAuth();
   document.querySelectorAll("[data-target-view]").forEach((button) => {
     button.addEventListener("click", () => {
       const target = document.querySelector('[data-view="' + CSS.escape(button.dataset.targetView) + '"]');
@@ -747,6 +828,8 @@ function init() {
     if (img.complete && img.naturalWidth === 0) markMissing();
   });
 }
+
+publishDashboardAuth();
 
 if (document.readyState === "loading") {
   document.addEventListener("DOMContentLoaded", init);

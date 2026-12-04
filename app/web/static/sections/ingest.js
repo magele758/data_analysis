@@ -107,6 +107,14 @@
   }
 
   function messageOf(err) {
+    if (err && (err.status === 401 || err.status === 403) && err.message) {
+      var authText = String(err.message);
+      var authReq = err.request_id
+        || (err.body && err.body.request_id)
+        || (err.data && err.data.request_id);
+      if (authReq && authText.indexOf(String(authReq)) === -1) authText += "\nrequest_id: " + authReq;
+      return authText;
+    }
     var detail = pickDetail(err);
     if (detail != null) {
       var text = formatDetail(detail);
@@ -370,33 +378,29 @@
     return data || {};
   }
 
-  async function postFile(fd) {
-    var res;
+  async function postFile(ctx, fd) {
+    if (!ctx || typeof ctx.api !== "function") {
+      var missing = new Error("壳层未提供 api");
+      missing.detail = missing.message;
+      throw missing;
+    }
+    var data;
     try {
-      res = await fetch("/api/v1/import/file", { method: "POST", body: fd });
+      data = await ctx.api("/import/file", { method: "POST", body: fd });
     } catch (err) {
-      var net = new Error(err && err.message ? err.message : "网络错误");
-      net.detail = net.message;
-      throw net;
-    }
-    var text = await res.text();
-    var data = null;
-    if (text) {
-      try {
-        data = JSON.parse(text);
-      } catch (err) {
-        data = null;
+      if (err && err.request_id == null) {
+        var bag = err.data || err.body;
+        if (bag && bag.request_id) err.request_id = bag.request_id;
       }
+      throw err;
     }
-    if (!res.ok || data == null || (data.status && data.status !== "success")) {
-      var fail = new Error("HTTP " + res.status);
-      if (data && data.detail != null) fail.detail = data.detail;
-      else if (text) fail.detail = text;
-      else fail.detail = "HTTP " + res.status;
-      if (data && data.request_id) fail.request_id = data.request_id;
+    if (data && data.status && data.status !== "success") {
+      var fail = new Error("请求未成功");
+      fail.detail = data.detail != null ? data.detail : (data.summary_text || data.summary || data);
+      fail.request_id = data.request_id;
       throw fail;
     }
-    return data;
+    return data || {};
   }
 
   function bindFile(form, out, ctx) {
@@ -429,7 +433,7 @@
       if (limit.value != null) fd.append("limit", String(limit.value));
       setBusy(form, true);
       try {
-        var data = await postFile(fd);
+        var data = await postFile(ctx, fd);
         var name = data.dataset_name || dataset;
         presentOk(out, data, { name: name, sessionId: sid });
         safeNotify(ctx, "数据集「" + name + "」已进入当前会话");

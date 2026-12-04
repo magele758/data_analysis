@@ -234,6 +234,116 @@
         { name: 'horizon', label: '预测步数', type: 'number', defaultValue: '12', min: '1', step: '1' },
         { name: 'model_type', label: '模型', type: 'select', options: [['arima', 'ARIMA'], ['holt', '指数平滑']], defaultValue: 'arima' }
       ]
+    },
+    {
+      id: 'sql',
+      label: 'SQL 沙箱',
+      method: 'POST',
+      path: '/api/v1/tools/sql',
+      requiresDataset: false,
+      hint: '只读 SQL。不需要数据集名称。行数上限默认 100。认证范围留空时按会话规则。',
+      fields: [
+        { name: 'sql_query', label: 'SQL', type: 'textarea', required: true, placeholder: 'SELECT * FROM sales LIMIT 20' },
+        { name: 'limit', label: '行数上限', type: 'number', defaultValue: '100', min: '1', step: '1' },
+        { name: 'endorsed_only', label: '认证范围', type: 'select', options: [
+          ['', '默认（按会话规则）'],
+          ['true', '仅已认证表'],
+          ['false', '允许未认证表']
+        ] }
+      ],
+      request: function (common, values) {
+        var body = {
+          session_id: common.sessionId,
+          sql_query: values.sql_query,
+          limit: values.limit != null ? values.limit : 100
+        };
+        if (values.endorsed_only === 'true') body.endorsed_only = true;
+        if (values.endorsed_only === 'false') body.endorsed_only = false;
+        return { method: 'POST', path: '/api/v1/tools/sql', body: body };
+      }
+    },
+    {
+      id: 'correlation',
+      label: '相关性',
+      method: 'POST',
+      path: '/api/v1/tools/correlation',
+      hint: '至少两列数值。留空列名时由服务端选择数值列。',
+      fields: [
+        { name: 'columns', label: '列', type: 'list', placeholder: 'amount, qty' },
+        { name: 'method', label: '方法', type: 'select', options: [['pearson', 'Pearson'], ['spearman', 'Spearman']], defaultValue: 'pearson' },
+        { name: 'group_col', label: '分组列', type: 'text', placeholder: 'region' }
+      ]
+    },
+    {
+      id: 'pivot',
+      label: '透视表',
+      method: 'POST',
+      path: '/api/v1/tools/pivot',
+      hint: '行维度、列维度与聚合值。',
+      fields: [
+        { name: 'rows', label: '行', type: 'list', required: true, placeholder: 'region' },
+        { name: 'columns', label: '列', type: 'text', required: true, placeholder: 'category' },
+        { name: 'values', label: '值', type: 'text', required: true, placeholder: 'sales' },
+        { name: 'agg_func', label: '聚合', type: 'select', options: AGG, defaultValue: 'SUM' },
+        { name: 'filters', label: '过滤', type: 'text', placeholder: "region = 'east'" },
+        { name: 'limit', label: '行数上限', type: 'number', defaultValue: '100', min: '1', step: '1' }
+      ]
+    },
+    {
+      id: 'clustering',
+      label: '聚类',
+      method: 'POST',
+      path: '/api/v1/tools/clustering',
+      hint: '至少 10 行。簇数留空时按自动 K 范围选择，默认 2 到 6。',
+      fields: [
+        { name: 'feature_cols', label: '特征列', type: 'list', required: true, placeholder: 'amount, qty' },
+        { name: 'n_clusters', label: '簇数', type: 'number', min: '2', step: '1' },
+        { name: 'auto_k_range', label: '自动 K 范围', type: 'text', placeholder: '2, 6' }
+      ],
+      request: function (common, values) {
+        var body = {
+          session_id: common.sessionId,
+          dataset_name: common.dataset,
+          feature_cols: values.feature_cols
+        };
+        if (values.n_clusters != null) {
+          if (!Number.isInteger(values.n_clusters) || values.n_clusters < 2) {
+            var badK = new Error('簇数至少为 2');
+            badK.detail = badK.message;
+            throw badK;
+          }
+          body.n_clusters = values.n_clusters;
+        }
+        var autoK = parseAutoKRange(values.auto_k_range);
+        if (autoK) body.auto_k_range = autoK;
+        return { method: 'POST', path: '/api/v1/tools/clustering', body: body };
+      }
+    },
+    {
+      id: 'rfm',
+      label: 'RFM',
+      method: 'POST',
+      path: '/api/v1/tools/rfm',
+      hint: '按用户、日期和金额做最近一次、频次、金额分群。',
+      fields: [
+        { name: 'user_col', label: '用户列', type: 'text', required: true, placeholder: 'user_id' },
+        { name: 'date_col', label: '日期列', type: 'text', required: true, placeholder: 'order_date' },
+        { name: 'amount_col', label: '金额列', type: 'text', required: true, placeholder: 'amount' }
+      ]
+    },
+    {
+      id: 'discover',
+      label: '自动洞察',
+      method: 'POST',
+      path: '/api/v1/insights/discover',
+      hint: '编排异常、相关、集中度与趋势，返回叙事、洞察和图。',
+      fields: [
+        { name: 'intent', label: '意图', type: 'text', placeholder: '看趋势和异常' },
+        { name: 'target_metric', label: '目标指标', type: 'text', placeholder: 'amount' },
+        { name: 'category_col', label: '类别列', type: 'text', placeholder: 'region' },
+        { name: 'time_col', label: '时间列', type: 'text', placeholder: 'order_date' },
+        { name: 'max_insights', label: '条数上限', type: 'number', defaultValue: '8', min: '1', step: '1' }
+      ]
     }
   ];
 
@@ -285,8 +395,10 @@
       root + ' .sec-analyze-endpoint{margin:10px 0 0;color:' + MUTED + ';font-family:"Noto Sans Mono",ui-monospace,SFMono-Regular,monospace;font-size:11px;letter-spacing:.02em;}',
       root + ' .sec-analyze-field{display:grid;grid-template-columns:88px minmax(0,1fr);column-gap:12px;align-items:center;margin:0;padding:8px 0;border-bottom:1px solid ' + LINE + ';}',
       root + ' .sec-analyze-field label{color:' + MUTED + ';font-size:12px;letter-spacing:.04em;}',
-      root + ' .sec-analyze-field input,' + root + ' .sec-analyze-field select{width:100%;margin:0;padding:2px 0;border:0;background:transparent;color:' + IVORY + ';font:inherit;font-size:13px;}',
-      root + ' .sec-analyze-field input::placeholder{color:rgba(163,155,142,.72);}',
+      root + ' .sec-analyze-field input,' + root + ' .sec-analyze-field textarea,' + root + ' .sec-analyze-field select{width:100%;margin:0;padding:2px 0;border:0;background:transparent;color:' + IVORY + ';font:inherit;font-size:13px;}',
+      root + ' .sec-analyze-field:has(textarea){align-items:start;}',
+      root + ' .sec-analyze-field textarea{min-height:88px;resize:vertical;}',
+      root + ' .sec-analyze-field input::placeholder,' + root + ' .sec-analyze-field textarea::placeholder{color:rgba(163,155,142,.72);}',
       root + ' .sec-analyze-field select option{background:' + LIFT + ';color:' + IVORY + ';}',
       root + ' .sec-analyze-field:focus-within{border-bottom-color:' + GOLD + ';}',
       root + ' .sec-analyze-field-note{grid-column:1 / -1;margin:4px 0 0;color:' + MUTED + ';font-size:11px;line-height:1.45;}',
@@ -295,7 +407,7 @@
       root + ' .sec-analyze-run{appearance:none;width:100%;margin-top:16px;padding:10px 12px;border:0;background:' + GOLD + ';color:' + INK + ';font-family:' + FONT_UI + ';font-size:12px;font-weight:500;letter-spacing:.18em;cursor:pointer;}',
       root + ' .sec-analyze-run:hover{background:#d4b56e;}',
       root + ' .sec-analyze-run:disabled{opacity:.45;cursor:default;}',
-      root + ' .sec-analyze-tab:focus-visible,' + root + ' .sec-analyze-run:focus-visible,' + root + ' .sec-analyze-field input:focus-visible,' + root + ' .sec-analyze-field select:focus-visible,' + root + ' .sec-analyze-check input:focus-visible{outline:1px solid ' + GOLD + ';outline-offset:3px;}',
+      root + ' .sec-analyze-tab:focus-visible,' + root + ' .sec-analyze-run:focus-visible,' + root + ' .sec-analyze-field input:focus-visible,' + root + ' .sec-analyze-field textarea:focus-visible,' + root + ' .sec-analyze-field select:focus-visible,' + root + ' .sec-analyze-check input:focus-visible{outline:1px solid ' + GOLD + ';outline-offset:3px;}',
       root + ' .sec-analyze-idle{min-height:280px;display:flex;align-items:center;}',
       root + ' .sec-analyze-empty{margin:0;color:' + MUTED + ';font-size:12px;line-height:1.5;}',
       root + ' .sec-analyze-summary{margin:0 0 12px;color:' + IVORY + ';font-size:14px;line-height:1.65;white-space:pre-wrap;}',
@@ -831,11 +943,99 @@
     container.querySelectorAll('.sec-analyze-chart').forEach(clearChartNode);
   }
 
+  function isDiscoverPayload(data) {
+    return !!(data && typeof data === 'object'
+      && data.narrative && typeof data.narrative === 'object'
+      && Array.isArray(data.insights)
+      && data.insight_graph && typeof data.insight_graph === 'object'
+      && (Array.isArray(data.actions_run) || data.ranking_method != null || data.total_insights != null));
+  }
+
+  function paintDiscover(resultEl, data) {
+    var narrative = data.narrative || {};
+    var story = el('section', 'sec-analyze-block result-conclusion');
+    story.appendChild(el('h4', 'sec-analyze-block-title', '数据故事'));
+    if (narrative.headline) story.appendChild(el('p', 'sec-analyze-summary', String(narrative.headline)));
+    (Array.isArray(narrative.sections) ? narrative.sections : []).forEach(function (section) {
+      story.appendChild(el('p', 'sec-analyze-summary', String(section)));
+    });
+    if (narrative.recommendation) {
+      story.appendChild(el('p', 'sec-analyze-note', '建议：' + String(narrative.recommendation)));
+    }
+    resultEl.appendChild(story);
+
+    var insights = Array.isArray(data.insights) ? data.insights : [];
+    var insightBlock = el('section', 'sec-analyze-block');
+    insightBlock.appendChild(el('h4', 'sec-analyze-block-title', '洞察（' + insights.length + '）'));
+    if (!insights.length) insightBlock.appendChild(el('p', 'sec-analyze-empty', '没有显著洞察。'));
+    insights.forEach(function (item) {
+      var card = el('div', 'sec-analyze-block');
+      var columns = item && item.subject && Array.isArray(item.subject.columns) ? item.subject.columns.join('、') : '';
+      card.appendChild(el('h4', 'sec-analyze-block-title', item && item.title ? String(item.title) : '洞察'));
+      var meta = [];
+      if (item && item.type) meta.push('类型 ' + item.type);
+      if (item && item.severity != null) meta.push('严重度 ' + item.severity);
+      if (columns) meta.push('涉及列 ' + columns);
+      if (meta.length) card.appendChild(el('p', 'sec-analyze-note', meta.join(' · ')));
+      if (item && item.statement) card.appendChild(el('p', 'sec-analyze-summary', String(item.statement)));
+      insightBlock.appendChild(card);
+    });
+    resultEl.appendChild(insightBlock);
+
+    var graph = data.insight_graph || {};
+    var graphBlock = el('section', 'sec-analyze-block');
+    graphBlock.appendChild(el('h4', 'sec-analyze-block-title', '洞察图'));
+    var nodes = Array.isArray(graph.nodes) ? graph.nodes : [];
+    var edges = Array.isArray(graph.edges) ? graph.edges : [];
+    if (!nodes.length) graphBlock.appendChild(el('p', 'sec-analyze-empty', '没有节点。'));
+    nodes.forEach(function (node) {
+      var bits = [node && node.id, node && node.type, node && node.title].filter(function (part) {
+        return part != null && part !== '';
+      });
+      var line = bits.join(' · ');
+      if (node && node.severity != null) line += (line ? ' · ' : '') + '严重度 ' + node.severity;
+      graphBlock.appendChild(el('p', 'sec-analyze-summary', line || '节点'));
+    });
+    if (edges.length) graphBlock.appendChild(el('p', 'sec-analyze-note', '关系'));
+    if (!edges.length) graphBlock.appendChild(el('p', 'sec-analyze-empty', '没有关系。'));
+    edges.forEach(function (edge) {
+      graphBlock.appendChild(el('p', 'sec-analyze-summary',
+        String(edge && edge.source || '') + ' → ' + String(edge && edge.target || '')
+        + (edge && edge.relation ? '（' + edge.relation + '）' : '')));
+    });
+    resultEl.appendChild(graphBlock);
+
+    var notes = el('section', 'sec-analyze-block');
+    notes.appendChild(el('h4', 'sec-analyze-block-title', '说明'));
+    if (data.ranking_method) notes.appendChild(el('p', 'sec-analyze-summary', '排序方法：' + String(data.ranking_method)));
+    if (data.ranking_caveat) notes.appendChild(el('p', 'sec-analyze-note', String(data.ranking_caveat)));
+    var caveats = Array.isArray(data.caveats) ? data.caveats : [];
+    if (!caveats.length && !data.ranking_method && !data.ranking_caveat) {
+      notes.appendChild(el('p', 'sec-analyze-empty', '没有额外注意事项。'));
+    }
+    caveats.forEach(function (caveat) {
+      notes.appendChild(el('p', 'sec-analyze-summary', typeof caveat === 'string' ? caveat : cellText(caveat)));
+    });
+    resultEl.appendChild(notes);
+  }
+
+  function appendResponseSource(resultEl, data) {
+    var source = el('details', 'result-source');
+    source.appendChild(el('summary', '', '查看完整响应与依据'));
+    source.appendChild(el('pre', 'sec-analyze-pre', JSON.stringify(data, null, 2)));
+    resultEl.appendChild(source);
+  }
+
   function paintResult(resultEl, data) {
     disposeCharts(resultEl);
     resultEl.textContent = '';
     if (!data || typeof data !== 'object') {
       resultEl.appendChild(el('p', 'sec-analyze-empty', '没有可展示的统计量。'));
+      return;
+    }
+    if (isDiscoverPayload(data)) {
+      paintDiscover(resultEl, data);
+      appendResponseSource(resultEl, data);
       return;
     }
     // Display only server-returned statistics; formatting does not recompute analysis.
@@ -895,10 +1095,7 @@
     if (!resultEl.childNodes.length) {
       resultEl.appendChild(el('p', 'sec-analyze-empty', '没有可展示的统计量。'));
     }
-    var source = el('details', 'result-source');
-    source.appendChild(el('summary', '', '查看完整响应与依据'));
-    source.appendChild(el('pre', 'sec-analyze-pre', JSON.stringify(data, null, 2)));
-    resultEl.appendChild(source);
+    appendResponseSource(resultEl, data);
   }
 
   function showError(resultEl, label, detail) {
@@ -908,6 +1105,19 @@
     box.appendChild(el('div', 'sec-analyze-error-label', label));
     box.appendChild(el('pre', '', formatDetail(detail)));
     resultEl.appendChild(box);
+  }
+
+  function parseAutoKRange(raw) {
+    if (raw == null) return null;
+    var text = String(raw).trim();
+    if (!text) return null;
+    var parts = text.split(/[,，]/).map(function (part) { return part.trim(); }).filter(Boolean);
+    if (parts.length !== 2 || parts.some(function (part) { return !/^-?\d+$/.test(part); })) {
+      var err = new Error('自动 K 范围需要两个整数，例如 2, 6');
+      err.detail = err.message;
+      throw err;
+    }
+    return parts.map(function (part) { return Number(part); });
   }
 
   function readValues(form, fields) {
@@ -1006,6 +1216,11 @@
         if (option[0] === field.defaultValue) opt.selected = true;
         input.appendChild(opt);
       });
+    } else if (field.type === 'textarea') {
+      input = document.createElement('textarea');
+      input.rows = field.rows || 5;
+      if (field.defaultValue != null) input.value = field.defaultValue;
+      if (field.placeholder) input.placeholder = field.placeholder;
     } else {
       input = document.createElement('input');
       input.type = field.type === 'number' ? 'number' : 'text';
@@ -1090,21 +1305,23 @@
       if (tab.hint) form.appendChild(el('p', 'sec-analyze-hint', tab.hint));
       if (tab.note) form.appendChild(el('p', 'sec-analyze-note', tab.note));
 
-      var datasetWrap = el('div', 'sec-analyze-field');
-      var datasetInput = document.createElement('input');
-      datasetInput.type = 'text';
-      datasetInput.name = 'dataset_name';
-      datasetInput.id = uid + '-dataset';
-      datasetInput.placeholder = '表名';
-      datasetInput.autocomplete = 'off';
-      datasetInput.spellcheck = false;
-      datasetInput.value = rememberedDataset;
-      datasetInput.addEventListener('input', function () { rememberedDataset = datasetInput.value.trim(); });
-      var datasetLabel = el('label', '', '数据集');
-      datasetLabel.htmlFor = datasetInput.id;
-      datasetWrap.appendChild(datasetLabel);
-      datasetWrap.appendChild(datasetInput);
-      form.appendChild(datasetWrap);
+      if (tab.requiresDataset !== false) {
+        var datasetWrap = el('div', 'sec-analyze-field');
+        var datasetInput = document.createElement('input');
+        datasetInput.type = 'text';
+        datasetInput.name = 'dataset_name';
+        datasetInput.id = uid + '-dataset';
+        datasetInput.placeholder = '表名';
+        datasetInput.autocomplete = 'off';
+        datasetInput.spellcheck = false;
+        datasetInput.value = rememberedDataset;
+        datasetInput.addEventListener('input', function () { rememberedDataset = datasetInput.value.trim(); });
+        var datasetLabel = el('label', '', '数据集');
+        datasetLabel.htmlFor = datasetInput.id;
+        datasetWrap.appendChild(datasetLabel);
+        datasetWrap.appendChild(datasetInput);
+        form.appendChild(datasetWrap);
+      }
 
       tab.fields.forEach(function (field) {
         form.appendChild(fieldNode(Object.assign({ uid: uid }, field)));
@@ -1139,23 +1356,29 @@
       var tab = tabById(activeId);
       var sessionId = currentSession(ctx);
       var datasetInput = form.querySelector('[name="dataset_name"]');
-      var dataset = datasetInput ? datasetInput.value.trim() : '';
-      rememberedDataset = dataset;
+      var dataset = datasetInput ? datasetInput.value.trim() : rememberedDataset;
+      if (datasetInput) rememberedDataset = dataset;
       var parsed = readValues(form, tab.fields);
       var missing = parsed.missing.slice();
       if (!sessionId) missing.unshift('会话');
-      if (!dataset) missing.unshift('数据集');
+      if (tab.requiresDataset !== false && !dataset) missing.unshift('数据集');
       if (missing.length) {
         showError(resultBody, '无法提交', '请填写：' + missing.join('、'));
         return;
       }
-      var request = typeof tab.request === 'function'
-        ? tab.request({ sessionId: sessionId, dataset: dataset }, parsed.values)
-        : {
-          method: 'POST',
-          path: tab.path,
-          body: Object.assign({ session_id: sessionId, dataset_name: dataset }, parsed.values)
-        };
+      var request;
+      try {
+        request = typeof tab.request === 'function'
+          ? tab.request({ sessionId: sessionId, dataset: dataset }, parsed.values)
+          : {
+            method: 'POST',
+            path: tab.path,
+            body: Object.assign({ session_id: sessionId, dataset_name: dataset }, parsed.values)
+          };
+      } catch (err) {
+        showError(resultBody, '无法提交', failureDetail(err));
+        return;
+      }
       var token = ++runToken;
       var button = form.querySelector('.sec-analyze-run');
       if (button) {
@@ -1172,7 +1395,9 @@
         if (window.innerWidth <= 760) result.scrollIntoView({behavior: 'auto', block: 'start'});
       }).catch(function (err) {
         if (token !== runToken || !resultBody.isConnected) return;
-        var detail = failureDetail(err);
+        var detail = (err && (err.status === 401 || err.status === 403) && err.message)
+          ? err.message
+          : failureDetail(err);
         showError(resultBody, '详情', detail);
         notify(ctx, formatDetail(detail));
       }).then(function () {
