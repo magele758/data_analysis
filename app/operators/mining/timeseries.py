@@ -67,7 +67,7 @@ def run_timeseries_forecast(
         raw_sql = (
             f'SELECT {safe_ident(time_col)} AS "__ts_time", {val_ref} AS "__ts_val" '
             f"FROM {safe_table_ref(dataset_name)} "
-            f"WHERE {val_ref} IS NOT NULL ORDER BY {safe_ident(time_col)} ASC NULLS LAST"
+            f"WHERE {val_ref} IS NOT NULL ORDER BY 1 ASC NULLS LAST"
         )
         df = con.execute(raw_sql).df()
         vals = np.asarray(df["__ts_val"].values, dtype=float)
@@ -186,7 +186,7 @@ def run_timeseries_forecast(
         "holdout": holdout,
         "calendar": calendar,
         "historical_preview": _historical_preview(
-            df, time_col, limit=200 if unparseable_rows else 15
+            df, time_col, limit=len(df) if unparseable_rows else 15
         ),
         "evidence": evidence(
             operator="timeseries_forecast",
@@ -222,6 +222,14 @@ def _historical_preview(df, time_col: str, limit: int = 15) -> List[Dict[str, An
         {"time": str(times.iloc[i]), "value": round(float(values.iloc[i]), 2)}
         for i in range(min(limit, len(df)))
     ]
+
+
+def _parse_datetimes(series):
+    """Parse each element on its own so mixed ISO dates and timestamps both resolve."""
+    try:
+        return pd.to_datetime(series, errors="coerce", format="mixed")
+    except (TypeError, ValueError):
+        return pd.to_datetime(series, errors="coerce")
 
 
 def _calendar_spine(df, time_col: str, gap_policy: str = "zero"):
@@ -268,7 +276,7 @@ def _calendar_spine_full(df, time_col: str, gap_policy: str = "zero"):
             report["status"] = "irregular"
             report["unparseable_time_rows"] = _bad_rows(null_mask)
         return observed, observed, report
-    parsed = pd.to_datetime(series, errors="coerce")
+    parsed = _parse_datetimes(series)
     # Any null or unparseable time key blocks a regular spine. Dropping those
     # rows and then reporting status=ok would hide the original values.
     bad_mask = parsed.isna()

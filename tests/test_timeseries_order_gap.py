@@ -956,3 +956,87 @@ def test_holdout_forecast_exception_keeps_converged_fit_status(con, monkeypatch)
     assert holdout["converged"] is True
     assert "converged=false" not in holdout.get("caveat", "")
     assert "converged=false" not in " ".join(result["evidence"]["caveats"])
+
+
+def _insert_bad_key_series(con, table):
+    start = pd.Timestamp("2024-01-01")
+    rows = [((start + pd.Timedelta(days=index)).date().isoformat(), float(index + 1)) for index in range(205)]
+    _insert(con, table, rows)
+    con.execute(f"INSERT INTO {table} VALUES (NULL, 101), (NULL, 102), ('bad', 103), ('bad', 104)")
+
+
+def _assert_full_bad_key_history(preview, chart_values):
+    assert len(preview) == 209
+    assert {101.0, 102.0, 103.0, 104.0} <= {row["value"] for row in preview}
+    historical = [row["val"] for row in chart_values if row["type"] == "Historical"]
+    assert len(historical) == 209
+    assert {101.0, 102.0, 103.0, 104.0} <= set(historical)
+
+
+@pytest.mark.anyio
+async def test_bad_key_history_beyond_200_rows_is_not_truncated_in_rest_and_mcp(con, monkeypatch):
+    from fastmcp import Client
+
+    from app.mcp_server import mcp
+
+    _insert_bad_key_series(con, "p2a_bad_long")
+    payload = {
+        "session_id": SID,
+        "dataset_name": "p2a_bad_long",
+        "time_col": "day",
+        "value_col": "sales",
+        "horizon": 2,
+    }
+    response = _rest_client(monkeypatch).post("/api/v1/tools/timeseries", json=payload)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["statistics"]["calendar"]["unparseable_time_rows"] == 4
+    _assert_full_bad_key_history(
+        body["statistics"]["historical_preview"], body["chart_spec"]["data"]["values"]
+    )
+
+    async with Client(mcp) as mcp_client:
+        result = await mcp_client.call_tool("timeseries_forecast", payload)
+    mcp_body = json.loads(result.content[0].text)
+    assert mcp_body["status"] == "success"
+    _assert_full_bad_key_history(
+        mcp_body["forecast"]["historical_preview"], mcp_body["chart_spec"]["data"]["values"]
+    )
+    assert mcp_body["forecast"]["historical_preview"] == body["statistics"]["historical_preview"]
+
+
+def test_time_column_named_ts_val_orders_by_time_key_not_value_alias(con):
+    con.execute('CREATE OR REPLACE TABLE p2a_ts_val_name ("__ts_val" INTEGER, sales DOUBLE)')
+    payload = ", ".join(f"({index}, {float(100 - index)})" for index in range(1, 13))
+    con.execute(f"INSERT INTO p2a_ts_val_name VALUES {payload}")
+    con.execute("INSERT INTO p2a_ts_val_name VALUES (NULL, 901), (NULL, 902)")
+    result = run_timeseries_forecast(SID, "p2a_ts_val_name", "__ts_val", "sales", horizon=2)
+    assert result["calendar"]["unparseable_time_rows"] == 2
+    preview = [row["value"] for row in result["historical_preview"]]
+    # Ordered by time key 1..12 (values 99 down to 88), NULL keys last. Ordering by the
+    # value alias would start at 88.
+    assert preview == [float(100 - index) for index in range(1, 13)] + [901.0, 902.0]
+
+
+def test_mixed_iso_date_and_timestamp_keys_parse_and_gap_policy_error_returns_400(con, monkeypatch):
+    rows = []
+    for day in range(1, 13):
+        if day == 5:
+            continue
+        key = "2024-01-10T00:00:00" if day == 10 else f"2024-01-{day:02d}"
+        rows.append((key, 20.0 + day))
+    _insert(con, "p2a_mixed_iso", rows)
+    frame = pd.DataFrame({"day": [key for key, _ in rows], "val": [value for _, value in rows]})
+    _vals, report = _calendar_spine(frame, "day")
+    assert report.get("unparseable_time_rows", 0) == 0
+    assert report["status"] == "ok" and report["step"] == "day" and report["missing_periods"] == 1
+    response = _rest_client(monkeypatch).post("/api/v1/tools/timeseries", json={
+        "session_id": SID,
+        "dataset_name": "p2a_mixed_iso",
+        "time_col": "day",
+        "value_col": "sales",
+        "horizon": 2,
+        "gap_policy": "error",
+    })
+    assert response.status_code == 400, response.text
+    assert "gap_policy=error" in response.json()["detail"]
