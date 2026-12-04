@@ -9,6 +9,8 @@
     { value: "unique", label: "唯一 unique" },
     { value: "between", label: "区间 between" },
     { value: "row_count", label: "行数 row_count" },
+    { value: "in_set", label: "集合 in_set" },
+    { value: "regex", label: "正则 regex" },
   ];
 
   var PLATFORMS = [
@@ -65,7 +67,8 @@
     ".sec-govern-textarea{min-height:72px;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;}",
     ".sec-govern-pair{display:grid;grid-template-columns:1fr 1fr;gap:12px;}",
     ".sec-govern-rule{border:1px solid " + LINE + ";border-radius:0;padding:12px;display:flex;flex-direction:column;gap:8px;background:" + INK + ";}",
-    ".sec-govern-rule-top,.sec-govern-inline{display:flex;gap:10px;align-items:center;}",
+    ".sec-govern-rule-top,.sec-govern-inline,.sec-govern-check{display:flex;gap:10px;align-items:center;}",
+    ".sec-govern-check{font-size:12px;color:" + PAPER + ";}",
     ".sec-govern-rule-top .sec-govern-select,.sec-govern-inline .sec-govern-input{width:auto;flex:1;min-width:0;}",
     ".sec-govern-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:4px;}",
     ".sec-govern-btn{border:1px solid " + LINE + ";background:transparent;color:" + PAPER + ";border-radius:0;padding:8px 14px;font:inherit;font-size:12px;letter-spacing:.08em;white-space:nowrap;flex:none;cursor:pointer;}",
@@ -178,6 +181,9 @@
       max_val: "",
       min_rows: "0",
       max_rows: "1000000",
+      values: "",
+      pattern: "",
+      allow_null: false,
     };
   }
 
@@ -229,7 +235,7 @@
     var rules = model.rules.map(function (rule, index) {
       return ruleHTML(rule, index, model.rules.length);
     }).join("");
-    return hint("对表运行 not_null、unique、between、row_count。") +
+    return hint("对表运行 not_null、unique、between、row_count、in_set、regex。") +
       field("表", "table", input("assert.table", model.table, 'placeholder="会话中的表名"')) +
       '<div class="sec-govern-field"><span class="sec-govern-label">规则 <span class="sec-govern-key">rules</span></span>' +
       rules + "</div>" +
@@ -246,6 +252,14 @@
         input("assert.rules." + index + ".min_val", rule.min_val, 'placeholder="min_val" inputmode="decimal"') +
         input("assert.rules." + index + ".max_val", rule.max_val, 'placeholder="max_val" inputmode="decimal"') +
         "</div>";
+    } else if (rule.type === "in_set") {
+      extra = input("assert.rules." + index + ".column", rule.column, 'placeholder="列名"') +
+        input("assert.rules." + index + ".values", rule.values || "", 'placeholder="允许值，逗号分隔"') +
+        checkbox("assert.rules." + index + ".allow_null", rule.allow_null, "允许空值");
+    } else if (rule.type === "regex") {
+      extra = input("assert.rules." + index + ".column", rule.column, 'placeholder="列名"') +
+        input("assert.rules." + index + ".pattern", rule.pattern || "", 'placeholder="正则表达式"') +
+        checkbox("assert.rules." + index + ".allow_null", rule.allow_null, "允许空值");
     } else {
       extra = '<div class="sec-govern-pair">' +
         input("assert.rules." + index + ".min_rows", rule.min_rows, 'placeholder="min_rows" inputmode="numeric"') +
@@ -336,6 +350,11 @@
     return '<select class="sec-govern-select" data-field="' + path + '" ' + (extra || "") + ">" + opts + "</select>";
   }
 
+  function checkbox(path, checked, label) {
+    return '<label class="sec-govern-check"><input type="checkbox" data-field="' + path + '"' +
+      (checked ? " checked" : "") + ">" + esc(label) + "</label>";
+  }
+
   function onClick(event, api) {
     readForm(api.root, api.state);
     var tab = event.target.closest && event.target.closest("[data-govern-tab]");
@@ -367,7 +386,7 @@
   function onField(event, api) {
     var el = event.target;
     if (!el || !el.getAttribute || !el.getAttribute("data-field")) return;
-    setPath(api.state, el.getAttribute("data-field"), el.value);
+    setPath(api.state, el.getAttribute("data-field"), fieldValue(el));
     if (el.getAttribute("data-rerender") === "1") render(api);
   }
 
@@ -387,8 +406,12 @@
   function readForm(root, state) {
     var fields = root.querySelectorAll("[data-field]");
     for (var i = 0; i < fields.length; i++) {
-      setPath(state, fields[i].getAttribute("data-field"), fields[i].value);
+      setPath(state, fields[i].getAttribute("data-field"), fieldValue(fields[i]));
     }
+  }
+
+  function fieldValue(el) {
+    return el.type === "checkbox" ? el.checked : el.value;
   }
 
   function submit(api) {
@@ -456,6 +479,26 @@
         type: "row_count",
         min_rows: parseCount(rule.min_rows, nth + "的 min_rows", true),
         max_rows: parseCount(rule.max_rows, nth + "的 max_rows", true),
+      };
+    }
+    // in_set / regex: 空值与空 pattern 原样交给后端按单条规则失败隔离，不阻断同 suite 的兄弟规则。
+    if (rule.type === "in_set") {
+      var values = String(rule.values || "").split(/[,，]/).map(function (item) {
+        return item.trim();
+      }).filter(Boolean);
+      return {
+        type: "in_set",
+        column: String(rule.column == null ? "" : rule.column).trim(),
+        values: values,
+        allow_null: rule.allow_null === true,
+      };
+    }
+    if (rule.type === "regex") {
+      return {
+        type: "regex",
+        column: String(rule.column == null ? "" : rule.column).trim(),
+        pattern: rule.pattern == null ? "" : String(rule.pattern),
+        allow_null: rule.allow_null === true,
       };
     }
     throw new Error(nth + "类型不受支持");

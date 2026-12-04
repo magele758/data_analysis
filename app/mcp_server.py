@@ -2,7 +2,9 @@ import os
 from app.ontology.ontology_engine import get_ontology_engine
 import json
 import logging
-from typing import List, Optional, Dict, Any
+import math
+import sys
+from typing import List, Optional, Dict, Any, Literal
 from fastmcp import FastMCP
 from starlette.middleware import Middleware
 from app.cluster.session_manager import SessionManager
@@ -13,6 +15,8 @@ from app.config import settings
 from app.engine.sql_guard import safe_ident, safe_model_sql
 from app.logging_setup import configure_logging
 from app.security import APIKeyPrefixMiddleware, is_loopback_host, validate_mcp_network_auth
+
+logger = logging.getLogger("app.mcp_server")
 from app.operators.eda import run_eda_profile
 from app.operators.variance import run_variance_decomposition
 from app.operators.correlation import run_correlation_analysis
@@ -196,23 +200,43 @@ def variance_decomposition(
     res = run_variance_decomposition(session_id, dataset_name, metric, dimensions, filters)
     return json.dumps({"status": "success", "variance_decomposition": res}, ensure_ascii=False)
 
-@mcp.tool(name="spss_regression_analysis", description="Run OLS or Logistic regression with full diagnostic battery (R2, F-test, VIF, DW residual test).")
+@mcp.tool(
+    name="spss_regression_analysis",
+    description=(
+        "Run ols, logistic, or ridge regression. OLS reports F-test, centered VIF (non-finite VIF is null with vif_infinite=true), "
+        "and residual diagnostics; VIF > 10 adds suggested_next naming this tool and the REST endpoint with model_type='ridge'. "
+        "alpha must be finite and > 0 for every model_type when given (error otherwise); Ridge uses it as the L2 strength or selects one via RidgeCV when omitted for a non-constant target; a constant dependent variable with alpha omitted skips cross-validation and returns alpha=null, alpha_selection='not_applicable'. "
+        "Ridge reports training R², the full-precision alpha and coefficients without coefficient p-values or confidence intervals "
+        "(inference='not_provided'). Rejects > 40 predictors or > 5,000,000 cells before loading data."
+    ),
+)
 def spss_regression_analysis(
     session_id: str,
     dataset_name: str,
     dependent_var: str,
     independent_vars: List[str],
-    model_type: str = "ols"
+    model_type: str = "ols",
+    alpha: Optional[float] = None,
 ) -> str:
-    res = run_spss_regression(session_id, dataset_name, dependent_var, independent_vars, model_type)
+    res = run_spss_regression(session_id, dataset_name, dependent_var, independent_vars, model_type, alpha=alpha)
     summary = NarrativeBuilder.generate_regression_narrative(res)
     return json.dumps({
         "status": "success",
         "summary": summary,
         "model_report": res
-    }, ensure_ascii=False)
+    }, ensure_ascii=False, allow_nan=False)
 
-@mcp.tool(name="detect_automated_insights", description="Detect anomaly outliers, temporal change points, and Gini dominance patterns. outlier_method is z_score, iqr, or isolation_forest. group_col is passed only to the trend action. top_k limits outliers and dominance.")
+def _sanitize_json(obj):
+    """Recursively replace NaN/Inf floats with None so the payload is strict JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+@mcp.tool(name="detect_automated_insights", description="Detect anomaly outliers, temporal change points, and Gini dominance patterns. outlier_method is z_score (default), iqr, mad (robust modified z-score), or isolation_forest. Every method returns evaluable=false (not evaluable, outlier_count=0 is never a silent zero) when the column has no non-null rows or only non-finite values (NaN/Inf; dropped values are recorded as non_finite_dropped in evidence.caveats); mad also returns evaluable=false when MAD=0. group_col is passed only to the trend action. top_k limits outliers and dominance.")
 def detect_automated_insights(
     session_id: str,
     dataset_name: str,
@@ -243,7 +267,7 @@ def detect_automated_insights(
             session_id, dataset_name, time_col, metric, group_col=group_col
         )
 
-    return json.dumps({"status": "success", "insights": insights}, ensure_ascii=False)
+    return json.dumps(_sanitize_json({"status": "success", "insights": insights}), ensure_ascii=False, allow_nan=False)
 
 @mcp.tool(name="memory_olap_aggregation", description="Fast multi-dimensional OLAP aggregation (Rollup/Cube/Slice&Dice) in memory.")
 def memory_olap_aggregation(
@@ -292,9 +316,18 @@ def rfm_segmentation(session_id: str, dataset_name: str, user_col: str, date_col
     res = run_rfm_segmentation(session_id, dataset_name, user_col, date_col, amount_col)
     return json.dumps({"status": "success", "rfm": res}, ensure_ascii=False)
 
-@mcp.tool(name="timeseries_forecast", description="Time-series forecast (ARIMA-family) for a value column over a horizon. chart_spec is a Vega-Lite line with a 95% interval band built from historical_preview and forecasts.")
-def timeseries_forecast(session_id: str, dataset_name: str, time_col: str, value_col: str, horizon: int = 12, model_type: str = "arima") -> str:
-    res = run_timeseries_forecast(session_id, dataset_name, time_col, value_col, horizon, model_type)
+@mcp.tool(name="timeseries_forecast", description="Time-series forecast for a value column over a horizon. model_type 'arima' uses order='fixed' (ARIMA(1,1,1)) or order='auto' (lowest finite AIC on p,d,q in {0,1,2}x{0,1}x{0,1,2}, excluding (0,0,0), 5s budget checked before every fit, each fit capped at 50 iterations, prefers converged fits, else falls back to a bounded (1,1,1) fit that is recorded in candidates with fallback=true; order_selection.budget_exhausted reports a spent budget). The holdout re-selects the order on the training window only and never sees holdout values, even under gap_policy='interpolate' (holdout MAPE uses only observed holdout points). gap_policy 'zero' fills calendar gaps with 0, 'interpolate' linearly interpolates them, and 'error' raises if any period is missing. Daily, weekly (about 7 days, season 52), and monthly spines are recognized; if any observation falls off the weekly grid the calendar is reported as irregular (off_grid_points) and all observations are kept as observed. MAPE is null when holdout actuals are all zero. chart_spec is a Vega-Lite line with a 95% interval band built from historical_preview and forecasts.")
+def timeseries_forecast(session_id: str, dataset_name: str, time_col: str, value_col: str, horizon: int = 12, model_type: str = "arima", order: Literal["fixed", "auto"] = "fixed", gap_policy: Literal["zero", "interpolate", "error"] = "zero") -> str:
+    res = run_timeseries_forecast(
+        session_id,
+        dataset_name,
+        time_col,
+        value_col,
+        horizon,
+        model_type,
+        order=order,
+        gap_policy=gap_policy,
+    )
     chart_spec = ChartSpecBuilder.build_time_series_forecast_chart(
         res.get("historical_preview") or [],
         res.get("forecasts") or [],
@@ -303,9 +336,9 @@ def timeseries_forecast(session_id: str, dataset_name: str, time_col: str, value
     )
     return json.dumps({"status": "success", "forecast": res, "chart_spec": chart_spec}, ensure_ascii=False)
 
-@mcp.tool(name="discover_insights", description="Automated insight discovery: orchestrates Analysis Actions (anomaly/correlation/dominance/trend) into ranked insights, an Insight Graph, and a data-story narrative. Rank is severity unless DATA_AGENT_LLM_BASE_URL is set, in which case the endpoint reorders ids from evidence fields and falls back to severity. Optional intent biases which actions run.")
-def discover_insights(session_id: str, dataset_name: str, intent: Optional[str] = None, target_metric: Optional[str] = None, category_col: Optional[str] = None, time_col: Optional[str] = None, max_insights: int = 8) -> str:
-    res = _discover_insights(session_id, dataset_name, intent=intent, target_metric=target_metric, category_col=category_col, time_col=time_col, max_insights=max_insights)
+@mcp.tool(name="discover_insights", description="Automated insight discovery: orchestrates Analysis Actions (anomaly/correlation/dominance/trend) into ranked insights, an Insight Graph, and a data-story narrative. Rank is severity unless DATA_AGENT_LLM_BASE_URL is set, in which case the endpoint reorders ids from evidence fields and falls back to severity. Optional intent biases which actions run. outlier_method is z_score (default), iqr, or mad (robust to heavy tails; any method on a column with no finite values, or mad with MAD=0, is reported in caveats as not evaluable). Each insight keeps legacy `evidence` and adds `evidence_v2` (schema_version 2.0, causal_claim=false). The result adds `next_actions`: request templates for compare_metric, decompose_change (mode=dimension, plus mode=ratio_dimension when ratio semantics are plausible) and analyze_sensitivity (method=mad). Each template lists `caller_must_fill` paths (window dates and time.complete_until); the engine never fills the completeness watermark, the caller must replace those placeholders before calling the tool.")
+def discover_insights(session_id: str, dataset_name: str, intent: Optional[str] = None, target_metric: Optional[str] = None, category_col: Optional[str] = None, time_col: Optional[str] = None, max_insights: int = 8, outlier_method: str = "z_score") -> str:
+    res = _discover_insights(session_id, dataset_name, intent=intent, target_metric=target_metric, category_col=category_col, time_col=time_col, max_insights=max_insights, outlier_method=outlier_method)
     return json.dumps({"status": "success", "insight_report": res}, ensure_ascii=False)
 
 # ---------------- Trace Ingestion (Path B) ----------------
@@ -612,14 +645,22 @@ def send_operational_webhook_alert(
     res = WebhookPusher.send_alert(webhook_url, title, message, platform, extra_metrics)
     return json.dumps({"status": "success", "alert_result": res}, ensure_ascii=False)
 
-@mcp.tool(name="assert_data_quality", description="Run Great-Expectations style declarative data quality assertions suite (nulls, uniqueness, range, rows).")
+@mcp.tool(name="assert_data_quality", description="Run Great-Expectations style data quality assertions in one table scan. Supported rule types: not_null, unique, between, row_count, in_set (values list of 1-200 scalars, no null (use allow_null); unknown columns fail only that rule), regex (DuckDB RE2 pattern, max 500 characters, allow_null). Failures return unexpected counts and percents only, never sample values.")
 def assert_data_quality(session_id: str, table: str, rules: List[Dict[str, Any]]) -> str:
     mgr = SessionManager()
     sess = mgr.get_session(session_id)
     if not sess:
         return json.dumps({"status": "error", "message": f"Session '{session_id}' not found"})
     con = sess.get_duckdb_conn()
-    res = DataQualityAssertions.run_suite(con, table, rules)
+    try:
+        res = DataQualityAssertions.run_suite(con, table, rules)
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False)
+    except Exception:
+        # Never echo raw exception text: it may carry table cell values.
+        # Do not log here: configure_logging() writes to stdout and would
+        # break the MCP stdio JSON-RPC stream.
+        return json.dumps({"status": "error", "message": "Quality assertion failed"})
     return json.dumps({"status": "success", "quality_report": res}, ensure_ascii=False)
 
 @mcp.tool(name="detect_table_schema_drift", description="Detect column additions, removals, and type alterations against baseline schema.")
@@ -870,7 +911,7 @@ def import_excel_or_csv(
     }, ensure_ascii=False)
 
 
-@mcp.tool(name='discover_business_report', description='Inspect a session dataset and suggest field mappings and latest comparison windows. Suggestions are candidates, not business semantics. Reuse session_id from import/connect. No external writes.')
+@mcp.tool(name='discover_business_report', description="Inspect a session dataset and suggest field mappings and latest comparison windows. Returns ranked metric_candidates/time_candidates (ID-like columns and unparseable time names are excluded from the preferred metric and time column), table endorsement status and context_hints (guides and registered metrics). Suggestions are candidates, not business semantics. closing_balance and distinct_count are not additive: use compare_metric, never decompose_change. ratio may use compare_metric or decompose_change (mode=ratio or mode=ratio_dimension). Additive sum may use decompose_change (mode=dimension). Reuse session_id from import/connect. No external writes.")
 def discover_business_report(session_id: str, dataset_name: str, grain: str = 'month') -> str:
     from app.operators.business_report import discover_report
     return json.dumps(discover_report(session_id,dataset_name,grain),ensure_ascii=False,default=str)
@@ -1090,6 +1131,16 @@ def audit_agent_context_health(session_id: str = "_global") -> str:
     res = ContextHealthAuditor.audit_session_health(session_id)
     return json.dumps({"status": "success", **res}, ensure_ascii=False)
 
+def _redirect_stdout_log_handlers_to_stderr() -> None:
+    """stdio 的 stdout 只能承载 JSON-RPC 帧：把指向 stdout 的日志 handler 改写到 stderr。"""
+    loggers = [logging.getLogger()]
+    loggers += [lg for lg in logging.Logger.manager.loggerDict.values() if isinstance(lg, logging.Logger)]
+    for lg in loggers:
+        for handler in lg.handlers:
+            if isinstance(handler, logging.StreamHandler) and handler.stream in (sys.stdout, sys.__stdout__):
+                handler.setStream(sys.stderr)
+
+
 def run_mcp_server(
     transport: Optional[str] = None,
     host: Optional[str] = None,
@@ -1101,6 +1152,7 @@ def run_mcp_server(
         configure_logging()
 
     if transport == "stdio":
+        _redirect_stdout_log_handlers_to_stderr()
         mcp.run()
     elif transport in {"streamable-http", "http", "sse"}:
         resolved_host = host or settings.MCP_HOST
