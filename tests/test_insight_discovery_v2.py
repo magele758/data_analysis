@@ -938,3 +938,123 @@ def test_discover_report_case_variant_reregistration_uses_latest():
     for name in ("Sales", "sales", "SALES"):
         rep = discover_report(sid, name)
         assert [c["column_name"] for c in rep["columns"]] == ["amount", "order_date", "v3"], name
+
+
+def _ext_access(con):
+    return con.execute("SELECT current_setting('enable_external_access')").fetchone()[0]
+
+
+def test_external_fn_regex_function_call_only():
+    from app.operators.sandbox import _EXTERNAL_FN
+
+    for sql in ("SELECT * FROM read_csv('x')", "SELECT * FROM \"read_csv\"('x')", "SELECT * FROM read_csv ('x')",
+                "SELECT * FROM main.read_csv('x')", "SELECT * FROM read_csv/*c*/('x')",
+                "SELECT * FROM read_csv -- c\n('x')", "SELECT * FROM READ_PARQUET('x')"):
+        assert _EXTERNAL_FN.search(sql), sql
+    for sql in ('SELECT "read_csv", y FROM "v_read"', 'SELECT COUNT("read_csv") FROM "v_read"',
+                'SELECT TRY_CAST("read_csv" AS DATE) FROM "v_read"'):
+        assert not _EXTERNAL_FN.search(sql), sql
+
+
+def test_view_with_read_csv_column_discover_and_sql_ok():
+    from app.operators.sandbox import run_duckdb_sql
+
+    sid = "p1a_fix_readcsv_col"
+    sess = _session(sid)
+    sess.register_dataset("base", _report_frame({"read_csv": [float(i) for i in range(12)], "y": [1.0] * 12}))
+    sess.get_duckdb_conn().execute('CREATE VIEW v_read AS SELECT read_csv, y, order_date AS dt FROM base')
+    rep = discover_report(sid, "v_read")
+    assert "read_csv" in [c["column_name"] for c in rep["columns"]]
+    resp = client.post("/api/v1/reports/discover", json={"session_id": sid, "dataset_name": "v_read"})
+    assert resp.status_code == 200, resp.text
+    assert "read_csv" in [c["column_name"] for c in resp.json()["columns"]]
+    out = run_duckdb_sql(sid, 'SELECT COUNT("read_csv") AS n FROM "v_read"', record_trail=False)
+    assert out["row_count"] == 1 and 12 in (out["data"][0].values() if isinstance(out["data"][0], dict) else out["data"][0])
+    for bad in ("SELECT * FROM read_csv('x.csv')", "SELECT * FROM \"read_csv\"('x.csv')",
+                "SELECT * FROM read_csv/*c*/('x.csv')"):
+        with pytest.raises(PermissionError):
+            run_duckdb_sql(sid, bad, record_trail=False)
+
+
+def test_discover_view_keeps_shared_connection_external_access(tmp_path):
+    csv_file = tmp_path / "dag.csv"
+    csv_file.write_text("amount,order_date\n1,2024-01-01\n2,2024-02-01\n", encoding="utf-8")
+    sid = "p1a_fix_ext_access"
+    sess = _session(sid)
+    sess.register_dataset("t", _report_frame())
+    con = sess.get_duckdb_conn()
+    con.execute(f"CREATE VIEW ext_v AS SELECT * FROM read_csv_auto('{csv_file.as_posix()}')")
+    con.execute("CREATE VIEW nested_ext_v AS SELECT * FROM ext_v")
+    con.execute("CREATE VIEW v_mem AS SELECT * FROM t")
+    assert _ext_access(con) is True
+    assert client.post("/api/v1/reports/discover", json={"session_id": sid, "dataset_name": "v_mem"}).status_code == 200
+    for name in ("ext_v", "nested_ext_v"):
+        assert client.post("/api/v1/reports/discover", json={"session_id": sid, "dataset_name": name}).status_code == 400
+        with pytest.raises(ValueError, match="数据表不存在"):
+            discover_report(sid, name)
+    assert _ext_access(con) is True
+    assert len(con.execute(f"SELECT * FROM read_csv_auto('{csv_file.as_posix()}')").fetchall()) == 2
+
+
+def test_discover_memory_view_snapshot_under_concurrent_reregistration():
+    import threading
+    import app.operators.business_report as br
+
+    sid = "p1a_fix_view_snapshot"
+    sess = _session(sid)
+    sess.register_dataset("t", _report_frame({"qty": [float(i) for i in range(12)]}))
+    sess.get_duckdb_conn().execute("CREATE VIEW v_snap AS SELECT * FROM t")
+    other = pa.table({"brand_new": [1.0, 2.0, 3.0]})
+    errors, threads = [], []
+    real = br._profile_columns
+
+    def wrapped(*args, **kwargs):
+        out = real(*args, **kwargs)
+
+        def swap():
+            try:
+                sess.register_dataset("t", other)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(repr(exc))
+
+        th = threading.Thread(target=swap)
+        th.start()
+        threads.append(th)
+        return out
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(br, "_profile_columns", wrapped)
+    try:
+        rep = discover_report(sid, "v_snap")
+    finally:
+        mp.undo()
+        for th in threads:
+            th.join(30)
+    assert not errors, errors
+    assert [r["column_name"] for r in rep["columns"]] == ["amount", "order_date", "qty"]
+    assert rep["periods"] is not None
+
+
+def test_malicious_temp_external_view_does_not_fall_back_to_persistent(tmp_path):
+    csv_file = tmp_path / "shadow.csv"
+    csv_file.write_text("amount,order_date\n1,2024-01-01\n", encoding="utf-8")
+    sid = "p1a_fix_shadow"
+    sess = _session(sid)
+    sess.register_dataset("t", _report_frame())
+    con = sess.get_duckdb_conn()
+    con.execute("CREATE VIEW shadowed AS SELECT * FROM t")
+    con.execute(f"CREATE TEMP VIEW shadowed AS SELECT * FROM read_csv_auto('{csv_file.as_posix()}')")
+    with pytest.raises(ValueError, match="数据表不存在"):
+        discover_report(sid, "shadowed")
+    assert client.post("/api/v1/reports/discover", json={"session_id": sid, "dataset_name": "shadowed"}).status_code == 400
+    assert _ext_access(con) is True
+
+
+def test_discover_bare_registered_relation_rejected(tmp_path):
+    csv_file = tmp_path / "bare.csv"
+    csv_file.write_text("amount,order_date\n1,2024-01-01\n", encoding="utf-8")
+    sid = "p1a_fix_bare_reg"
+    con = _session(sid).get_duckdb_conn()
+    con.register("r", con.read_csv(csv_file.as_posix()))
+    with pytest.raises(ValueError, match="数据表不存在"):
+        discover_report(sid, "r")

@@ -9,6 +9,8 @@ from contextlib import ExitStack, contextmanager
 import duckdb
 from app.cluster.session_manager import SessionManager
 
+from app.config import settings
+from app.engine.arrow_utils import ArrowUtils
 from app.operators.sandbox import run_duckdb_sql
 from app.schemas.requests import BusinessReportRequest
 from app.nlg.narrative_builder import NarrativeBuilder
@@ -54,17 +56,111 @@ def _rows(cur, sql):
     return [dict(zip(names, row)) for row in res.fetchall()]
 
 
+def _exec_view_sql(sb, vsql):
+    """Replay one CREATE VIEW statement on the sandbox; anything but a single CREATE is rejected."""
+    stmts = duckdb.extract_statements(vsql)
+    if len(stmts) != 1 or not vsql.lstrip().upper().startswith('CREATE '):
+        raise duckdb.InvalidInputException('unsupported view definition')
+    sb.execute(vsql)
+
+
+def _replay_views(sb, items):
+    """Topologically replay views until fixpoint. Returns the items that could not be built:
+    CatalogException waits for the next round (nested views), any other duckdb.Error is final."""
+    pending, failed = list(items), []
+    while pending:
+        waiting = []
+        for item in pending:
+            try:
+                _exec_view_sql(sb, item[2])
+            except duckdb.CatalogException:
+                waiting.append(item)
+            except duckdb.Error:
+                failed.append(item)
+        if len(waiting) == len(pending):
+            failed.extend(waiting)
+            break
+        pending = waiting
+    return failed
+
+
+def _build_view_sandbox(sess, con, target):
+    """Atomic in-memory snapshot of the session's SQL views on a fresh connection with external access
+    off. Caller holds sess._lock. The shared connection is never reconfigured: DuckDB cannot turn
+    enable_external_access back on, so it must stay True there. Raises ValueError(_MISSING) when the
+    target cannot be rebuilt (external/unsafe view, or a bare registered relation)."""
+    sb = duckdb.connect(':memory:')
+    try:
+        sb.execute('SET enable_external_access=false')
+        sb.execute(f"SET memory_limit = '{int(settings.MAX_MEMORY_PER_SESSION_MB)}MB'")
+        sb.execute(f'SET threads = {settings.DUCKDB_THREADS}')
+        cur_db = con.execute('SELECT current_database()').fetchone()[0]
+        persistent, temp = [], []
+        for db, schema, name, is_temp, vsql in con.execute(
+                'SELECT database_name, schema_name, view_name, temporary, sql FROM duckdb_views() WHERE NOT internal').fetchall():
+            if not vsql or not str(vsql).strip():
+                continue  # register()ed relation: only sess.datasets entries are mirrored, below
+            if is_temp:
+                temp.append((schema, name, vsql))
+            elif db == cur_db:
+                persistent.append((schema, name, vsql))
+        all_sql = _ascii_lower(' '.join(v[2] for v in persistent + temp))
+        for schema in {v[0] for v in persistent if v[0] != 'main'}:
+            sb.execute(f'CREATE SCHEMA IF NOT EXISTS {quote(schema)}')
+
+        tables = con.execute('SELECT database_name, schema_name, table_name, temporary FROM duckdb_tables() '
+                             'WHERE NOT internal ORDER BY temporary ASC').fetchall()
+        temp_tables = {_ascii_lower(t[2]) for t in tables if t[3] and t[1] == 'main'}
+        dataset_keys = {_ascii_lower(k) for k in sess.datasets}
+        for n, (db, schema, tname, is_temp) in enumerate(tables):
+            low = _ascii_lower(tname)
+            if low not in all_sql and _ascii_lower(tname.replace('"', '""')) not in all_sql:
+                continue  # not referenced by any view: do not copy unrelated tables
+            if not is_temp and db != cur_db:
+                continue
+            arrow = ArrowUtils.fetch_table(con.execute(f'SELECT * FROM {quote(db)}.{quote(schema)}.{quote(tname)}'))
+            shadowed = not is_temp and schema == 'main' and (low in temp_tables or low in dataset_keys)
+            if schema == 'main' and not shadowed:
+                sb.register(tname, arrow)
+                continue
+            if schema != 'main':
+                sb.execute(f'CREATE SCHEMA IF NOT EXISTS {quote(schema)}')
+            tmp = f'__mirror_{n}'
+            sb.register(tmp, arrow)
+            sb.execute(f'CREATE TABLE {quote(schema)}.{quote(tname)} AS SELECT * FROM {quote(tmp)}')
+            sb.unregister(tmp)
+        for _, meta in sorted(((i, m) for i, m in enumerate(sess.datasets.values())),
+                              key=lambda im: (getattr(im[1], 'loaded_at', 0.0), im[0])):
+            sb.register(meta.name, meta.table)
+
+        failed_persistent = _replay_views(sb, persistent)
+        failed_temp = _replay_views(sb, temp)
+        in_temp = any(v[0] == 'main' and _ascii_lower(v[1]) == target for v in temp)
+        failed = failed_temp if in_temp else failed_persistent
+        if any(v[0] == 'main' and _ascii_lower(v[1]) == target for v in failed):
+            raise ValueError(_MISSING)  # never fall back from a failed temp view to a same-name persistent one
+        built = {_ascii_lower(str(r[0])) for r in sb.execute(
+            "SELECT view_name FROM duckdb_views() WHERE NOT internal AND schema_name = 'main'").fetchall()}
+        if target not in built:
+            raise ValueError(_MISSING)
+        return sb
+    except BaseException:
+        sb.close()
+        raise
+
+
 @contextmanager
 def _bound_object(session_id, table):
     """Resolve `table` once and yield (run, canonical_name); `run(sql)` returns list-of-dict rows.
 
-    - Arrow dataset: registered on an independent cursor (pure memory, zero-copy), session lock held.
-    - SQL view (incl. views over external CSV/Parquet): lock released, queries go through run_duckdb_sql
-      (enable_external_access=false). Never run on a cursor that still allows external access.
-    - Temporary base table: executed on the session connection (cursors cannot see temp objects).
-    - Persistent base table: independent cursor.
-    - Anything else (file paths, unknown names): ValueError before any SQL touches the name.
-    For every lock-holding branch all queries of the with-body share one atomic snapshot.
+    Resolution follows DuckDB precedence: Arrow dataset, temp view, temp table, persistent view,
+    persistent table; anything else (file paths, unknown names) raises ValueError before any SQL runs.
+    - Arrow dataset: independent cursor, zero-copy register, session lock held.
+    - SQL view (temp or persistent): snapshot rebuilt on a private in-memory connection with
+      enable_external_access=false (see _build_view_sandbox); lock released once the snapshot exists.
+      External CSV/Parquet views fail to rebuild and are rejected. The shared connection is untouched.
+    - Temp base table: session connection (cursors cannot see temp objects), lock held.
+    - Persistent base table: independent cursor, lock held.
     """
     if not isinstance(table, str) or not table.strip():
         raise ValueError(_MISSING)
@@ -74,27 +170,40 @@ def _bound_object(session_id, table):
     con = sess.get_duckdb_conn()
     target = _ascii_lower(table)
     with ExitStack() as stack:
-        stack.enter_context(sess._lock)  # non-reentrant: never call _query while held
+        lock = stack.enter_context(ExitStack())
+        lock.enter_context(sess._lock)  # non-reentrant; released early for the sandbox branch
         meta = _find_dataset(sess, table)
         if meta is not None:
             cur = con.cursor()
-            stack.callback(cur.close)
+            lock.callback(cur.close)
             cur.register(meta.name, meta.table)
             yield (lambda sql: _rows(cur, sql)), meta.name
             return
-        views = {_ascii_lower(str(r[0])) for r in con.execute("SELECT view_name FROM duckdb_views() WHERE NOT internal").fetchall()}
-        if target in views:
-            stack.close()
-            yield (lambda sql: _query(session_id, sql, limit=10 ** 6)), table
+        cur_db = con.execute('SELECT current_database()').fetchone()[0]
+        kinds = {}
+        for db, schema, name, is_temp, vsql in con.execute(
+                'SELECT database_name, schema_name, view_name, temporary, sql FROM duckdb_views() WHERE NOT internal').fetchall():
+            if schema == 'main' and _ascii_lower(str(name)) == target and (is_temp or db == cur_db):
+                if is_temp and not (vsql and str(vsql).strip()):
+                    raise ValueError(_MISSING)  # bare register()ed relation outside sess.datasets
+                kinds['temp_view' if is_temp else 'view'] = True
+        for db, schema, name, is_temp in con.execute(
+                'SELECT database_name, schema_name, table_name, temporary FROM duckdb_tables() WHERE NOT internal').fetchall():
+            if schema == 'main' and _ascii_lower(str(name)) == target and (is_temp or db == cur_db):
+                kinds['temp_table' if is_temp else 'table'] = True
+        if 'temp_view' in kinds or ('view' in kinds and 'temp_table' not in kinds):
+            sb = _build_view_sandbox(sess, con, target)
+            stack.callback(sb.close)
+            lock.close()
+            yield (lambda sql: _rows(sb, sql)), table
             return
-        tables = {_ascii_lower(str(r[0])): bool(r[1]) for r in con.execute("SELECT table_name, temporary FROM duckdb_tables() WHERE NOT internal").fetchall()}
-        if target not in tables:
-            raise ValueError(_MISSING)
-        if tables[target]:
+        if 'temp_table' in kinds:
             yield (lambda sql: _rows(con, sql)), table
             return
+        if 'table' not in kinds:
+            raise ValueError(_MISSING)
         cur = con.cursor()
-        stack.callback(cur.close)
+        lock.callback(cur.close)
         yield (lambda sql: _rows(cur, sql)), table
 
 
