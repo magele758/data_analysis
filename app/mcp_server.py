@@ -1,7 +1,9 @@
 import os
 from app.ontology.ontology_engine import get_ontology_engine
 import json
+import logging
 import math
+import sys
 from typing import List, Optional, Dict, Any, Literal
 from fastmcp import FastMCP
 from app.cluster.session_manager import SessionManager
@@ -11,6 +13,8 @@ from app.catalog.meta_registry import TableAsset as _TA, ColumnMeta as _CM
 from app.config import settings
 from app.engine.sql_guard import safe_ident, safe_model_sql
 from app.logging_setup import configure_logging
+
+logger = logging.getLogger("app.mcp_server")
 
 # MCP 运行在 stdio transport，日志只能写文件或 stderr
 # configure_logging() 默认写 stdout 会污染协议流，这里先导入模块让后续代码能用 logger
@@ -643,14 +647,22 @@ def send_operational_webhook_alert(
     res = WebhookPusher.send_alert(webhook_url, title, message, platform, extra_metrics)
     return json.dumps({"status": "success", "alert_result": res}, ensure_ascii=False)
 
-@mcp.tool(name="assert_data_quality", description="Run Great-Expectations style declarative data quality assertions suite (nulls, uniqueness, range, rows).")
+@mcp.tool(name="assert_data_quality", description="Run Great-Expectations style data quality assertions in one table scan. Supported rule types: not_null, unique, between, row_count, in_set (values list of 1-200 scalars, no null (use allow_null); unknown columns fail only that rule), regex (DuckDB RE2 pattern, max 500 characters, allow_null). Failures return unexpected counts and percents only, never sample values.")
 def assert_data_quality(session_id: str, table: str, rules: List[Dict[str, Any]]) -> str:
     mgr = SessionManager()
     sess = mgr.get_session(session_id)
     if not sess:
         return json.dumps({"status": "error", "message": f"Session '{session_id}' not found"})
     con = sess.get_duckdb_conn()
-    res = DataQualityAssertions.run_suite(con, table, rules)
+    try:
+        res = DataQualityAssertions.run_suite(con, table, rules)
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False)
+    except Exception:
+        # Never echo raw exception text: it may carry table cell values.
+        # Do not log here: configure_logging() writes to stdout and would
+        # break the MCP stdio JSON-RPC stream.
+        return json.dumps({"status": "error", "message": "Quality assertion failed"})
     return json.dumps({"status": "success", "quality_report": res}, ensure_ascii=False)
 
 @mcp.tool(name="detect_table_schema_drift", description="Detect column additions, removals, and type alterations against baseline schema.")
@@ -1121,6 +1133,16 @@ def audit_agent_context_health(session_id: str = "_global") -> str:
     res = ContextHealthAuditor.audit_session_health(session_id)
     return json.dumps({"status": "success", **res}, ensure_ascii=False)
 
+def _redirect_stdout_log_handlers_to_stderr() -> None:
+    """stdio 的 stdout 只能承载 JSON-RPC 帧：把指向 stdout 的日志 handler 改写到 stderr。"""
+    loggers = [logging.getLogger()]
+    loggers += [lg for lg in logging.Logger.manager.loggerDict.values() if isinstance(lg, logging.Logger)]
+    for lg in loggers:
+        for handler in lg.handlers:
+            if isinstance(handler, logging.StreamHandler) and handler.stream in (sys.stdout, sys.__stdout__):
+                handler.setStream(sys.stderr)
+
+
 def run_mcp_server(
     transport: Optional[str] = None,
     host: Optional[str] = None,
@@ -1129,6 +1151,7 @@ def run_mcp_server(
 ) -> None:
     transport = (transport or settings.MCP_TRANSPORT or "stdio").strip().lower()
     if transport == "stdio":
+        _redirect_stdout_log_handlers_to_stderr()
         mcp.run()
     elif transport in {"streamable-http", "http"}:
         mcp.run(

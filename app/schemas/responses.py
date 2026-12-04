@@ -180,3 +180,20 @@ class ReportDiscoverResponse(BaseModel):
     endorsement: Dict[str, Any]
     context_hints: Dict[str, Any]
     notice: str
+
+
+class QualitySuiteResponse(BaseModel):
+    table_name: str
+    total_assertions: int
+    passed_assertions: int
+    failed_assertions: int
+    data_health_score: float
+    all_passed: bool
+    scan_duration_ms: float
+    assertion_results: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description=(
+            "One result per rule, in request order. Failed in_set/regex/unknown-column "
+            "rules carry a message; counts and percents only, never cell sample values."
+        ),
+    )

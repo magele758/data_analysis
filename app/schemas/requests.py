@@ -214,7 +214,17 @@ class WebhookAlertRequest(BaseModel):
 class QualitySuiteRequest(BaseModel):
     session_id: str
     table: str
-    rules: List[Dict[str, Any]]
+    rules: List[Dict[str, Any]] = Field(
+        ...,
+        description=(
+            "Declarative quality rules evaluated in one table scan. "
+            "Supported types: not_null (column), unique (column), "
+            "between (column, min_val, max_val), row_count (min_rows, max_rows), "
+            "in_set (column, values list of 1-200 non-null scalars, allow_null; use allow_null instead of null in values), "
+            "regex (column, pattern of at most 500 characters, allow_null). "
+            "Failures return unexpected counts and percents only, never sample values."
+        ),
+    )
 
 class SchemaDriftRequest(BaseModel):
     session_id: str

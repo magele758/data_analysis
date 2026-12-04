@@ -30,7 +30,7 @@ from app.schemas.requests import (
     OntologyTraverseRequest, OntologyActionExecRequest, OntologyFunctionEvalRequest,
     OntologyValidateCommitmentRequest, TraceImportRequest,
 )
-from app.schemas.responses import AnalysisResponse, InsightDiscoverResponse
+from app.schemas.responses import AnalysisResponse, InsightDiscoverResponse, QualitySuiteResponse
 from app.cluster.session_manager import SessionManager
 from app.connectors.factory import ConnectorFactory, read_source
 from app.connectors.trace_importer import TraceImporter
@@ -723,14 +723,21 @@ def api_send_webhook_alert(req: WebhookAlertRequest):
 
 # ----------------- Modern Data Stack: Observability & Quality -----------------
 
-@app.post("/api/v1/observability/assert")
+@app.post("/api/v1/observability/assert", response_model=QualitySuiteResponse)
 def api_run_quality_assertions(req: QualitySuiteRequest):
     mgr = SessionManager()
     sess = mgr.get_session(req.session_id)
     if not sess:
         raise HTTPException(status_code=404, detail="Session not found")
     con = sess.get_duckdb_conn()
-    return DataQualityAssertions.run_suite(con, req.table, req.rules)
+    try:
+        return DataQualityAssertions.run_suite(con, req.table, req.rules)
+    except ValueError as exc:
+        raise _client_error(exc)
+    except Exception as exc:
+        # Never echo raw exception text: it may carry table cell values.
+        logger.error("quality assertion failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Quality assertion failed")
 
 @app.post("/api/v1/observability/drift")
 def api_detect_schema_drift(req: SchemaDriftRequest):
