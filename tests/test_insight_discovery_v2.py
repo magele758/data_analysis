@@ -1123,3 +1123,51 @@ def test_malicious_temp_external_view_shadowing_persistent_base_rejects_upper_vi
     with pytest.raises(ValueError, match="数据表不存在"):
         discover_report(sid, "v_upper")
     assert _ext_access(con) is True
+
+
+def test_view_over_table_with_generated_columns_and_sequence_default_returns_200():
+    sid = "p1a_plain_col_mirror"
+    con = _session(sid).get_duckdb_conn()
+    con.execute("CREATE SEQUENCE p1a_order_seq START 100")
+    con.execute(
+        "CREATE TABLE gen_seq_base ("
+        "id INTEGER DEFAULT nextval('p1a_order_seq'), "
+        "amount DOUBLE, "
+        "doubled DOUBLE GENERATED ALWAYS AS (amount * 2) VIRTUAL, "
+        "tz TIME WITH TIME ZONE, "
+        "order_date DATE)"
+    )
+    con.execute(
+        "INSERT INTO gen_seq_base (amount, tz, order_date) "
+        "SELECT i::DOUBLE * 10.0, TIMETZ '01:02:03-05:00', DATE '2024-01-01' + (i * 15)::INT "
+        "FROM range(1, 13) t(i)"
+    )
+    con.execute("CREATE VIEW v_gen_seq AS SELECT id, amount, doubled, tz, order_date FROM gen_seq_base")
+    resp = _discover(sid, "v_gen_seq")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    types = {c["column_name"]: c["column_type"] for c in body["columns"]}
+    assert types["id"] == "INTEGER"
+    assert types["doubled"] == "DOUBLE"
+    assert types["tz"] == "TIME WITH TIME ZONE"
+    assert body["periods"] is not None
+    assert _ext_access(con) is True
+
+
+def test_replay_views_word_boundary_does_not_deadlock_prefix_view_names():
+    sid = "p1a_word_boundary_views"
+    con = _session(sid).get_duckdb_conn()
+    _dated_base(con, "src_tbl", "2024-02-01")
+    # Persistent view `vv` has no dependency on temp view `v`; `v` reads `vv`.
+    # Even with a persistent table `v` present (making `v` a shadowed name),
+    # `vv` must not falsely wait on `v` due to substring matching (`v` in `vv` or `VIEW`).
+    _dated_base(con, "v", "2024-01-01")
+    con.execute("CREATE VIEW vv AS SELECT amount, order_date FROM src_tbl")
+    con.execute("CREATE TEMP VIEW v AS SELECT amount * 2 AS amount, order_date FROM vv")
+    r_vv = _discover(sid, "vv")
+    assert r_vv.status_code == 200, r_vv.text
+    assert r_vv.json()["periods"]["current_start"] == "2024-02-01"
+    r_v = _discover(sid, "v")
+    assert r_v.status_code == 200, r_v.text
+    assert r_v.json()["periods"]["current_start"] == "2024-02-01"
+    assert _ext_access(con) is True
