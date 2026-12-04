@@ -7,6 +7,8 @@ from app.cluster.session_manager import SessionManager
 from app.connectors.factory import ConnectorFactory, read_source
 from app.connectors.trace_importer import TraceImporter
 from app.catalog.meta_registry import TableAsset as _TA, ColumnMeta as _CM
+from app.config import settings
+from app.engine.sql_guard import safe_ident, safe_model_sql
 from app.logging_setup import configure_logging
 
 # MCP 运行在 stdio transport，日志只能写文件或 stderr
@@ -519,6 +521,36 @@ def create_wide_table(
     except (ValueError, FileNotFoundError) as exc:
         return json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False)
     return json.dumps({"status": "success", "wide_table": res}, ensure_ascii=False)
+
+@mcp.tool(
+    name="register_dag_model",
+    description=(
+        "Register a named read-only SQL model for a session's dbt-style DAG. "
+        "Defaults to table materialization and infers dependencies when depends_on is empty. "
+        "Call run_dag_pipeline with the same session_id to materialize the model."
+    ),
+)
+def register_dag_model(
+    session_id: str,
+    name: str,
+    sql: str,
+    materialization: str = "table",
+    depends_on: Optional[List[str]] = None,
+) -> str:
+    try:
+        safe_ident(name)
+        safe_model_sql(sql)
+        model = DAGModel(
+            name=name,
+            sql=sql,
+            materialization=materialization,
+            depends_on=depends_on or [],
+        )
+        registered = get_pipeline_engine(session_id).register_model(model)
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False)
+    return json.dumps({"status": "success", "model": registered.model_dump()}, ensure_ascii=False)
+
 
 @mcp.tool(name="run_dag_pipeline", description="Execute a dbt-style DAG. Models in the same stage run one after another on the session connection, not concurrently.")
 def run_dag_pipeline(session_id: str) -> str:
@@ -1059,5 +1091,34 @@ def audit_agent_context_health(session_id: str = "_global") -> str:
     res = ContextHealthAuditor.audit_session_health(session_id)
     return json.dumps({"status": "success", **res}, ensure_ascii=False)
 
+def run_mcp_server(
+    transport: Optional[str] = None,
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+    path: Optional[str] = None,
+) -> None:
+    transport = (transport or settings.MCP_TRANSPORT or "stdio").strip().lower()
+    if transport == "stdio":
+        mcp.run()
+    elif transport in {"streamable-http", "http"}:
+        mcp.run(
+            transport="streamable-http",
+            host=host or settings.MCP_HOST,
+            port=port or settings.MCP_SSE_PORT,
+            path=path or settings.MCP_PATH,
+        )
+    elif transport == "sse":
+        mcp.run(
+            transport="sse",
+            host=host or settings.MCP_HOST,
+            port=port or settings.MCP_SSE_PORT,
+        )
+    else:
+        raise ValueError(
+            f"Unsupported MCP transport {transport!r}. "
+            "Expected stdio, streamable-http, http, or sse."
+        )
+
+
 if __name__ == "__main__":
-    mcp.run()
+    run_mcp_server()
