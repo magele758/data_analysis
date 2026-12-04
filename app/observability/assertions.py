@@ -1,8 +1,8 @@
+from fractions import Fraction
 from decimal import Context, Decimal, DecimalException, InvalidOperation, localcontext
 from typing import Dict, List, Any, Optional, Tuple
 import math
 import re
-import struct
 import duckdb
 import time
 
@@ -47,6 +47,14 @@ _INTEGER_CAST = {
 _NUMBER_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
 _DECIMAL_TYPE_RE = re.compile(r"^(DECIMAL|NUMERIC)\(\s*(\d+)\s*,\s*(\d+)\s*\)$")
 _DECIMAL_CTX = Context(prec=80)
+
+# IEEE-754 round-to-nearest-even boundaries as exact rationals.
+# binary32: 2^-150 is the tie between 0 and 2^-149 (0 is even -> rounds to 0);
+# (2^25-1)*2^103 is the tie between FLT_MAX and 2^128 (FLT_MAX odd -> rounds to inf).
+_F32_UNDERFLOW_TIE = Fraction(1, 2**150)
+_F32_OVERFLOW_TIE = Fraction((2**25 - 1) * (2**103))
+_F64_UNDERFLOW_TIE = Fraction(1, 2**1075)
+_F64_OVERFLOW_TIE = Fraction((2**54 - 1) * (2**970))
 _COMPOSITE_BASES = frozenset({"STRUCT", "MAP", "UNION", "LIST", "ARRAY"})
 _IN_SET_NULL_MESSAGE = "in_set values cannot contain null; use allow_null=true instead"
 
@@ -161,31 +169,34 @@ def _decimal_param(value: Any, precision: int, scale: int) -> Optional[str]:
         return None
 
 
-def _float_param(value: Any, float_type: str) -> Optional[float]:
+def _float_param(value: Any, float_type: str) -> Optional[str]:
+    """Canonical decimal string for a single exact IEEE-754 rounding inside DuckDB.
+
+    Never goes through Python float(): binary64 -> binary32 would round twice.
+    Entries that round to 0 or overflow to inf can never equal a stored finite value.
+    """
     parsed = _parse_decimal(value)
     if parsed is None:
         return None
-    if parsed != 0 and (parsed.adjusted() > 310 or parsed.adjusted() < -330):
+    if parsed == 0:
+        return "0"
+    if float_type == "FLOAT":
+        max_exp, min_exp = 40, -47
+        underflow_tie, overflow_tie = _F32_UNDERFLOW_TIE, _F32_OVERFLOW_TIE
+    else:
+        max_exp, min_exp = 310, -326
+        underflow_tie, overflow_tie = _F64_UNDERFLOW_TIE, _F64_OVERFLOW_TIE
+    adjusted = parsed.adjusted()
+    if adjusted > max_exp or adjusted < min_exp:
         return None
     try:
-        number = float(parsed)
-        if not math.isfinite(number):
-            return None
-        # Underflow would become 0 and falsely match a zero cell.
-        if number == 0.0 and parsed != 0:
-            return None
-        if float_type == "FLOAT":
-            # binary32 rounding, not a hand-written Decimal cap: FLT_MAX read back
-            # as 3.4028234663852886e+38 must still match.
-            try:
-                number32 = struct.unpack("!f", struct.pack("!f", number))[0]
-            except OverflowError:
-                return None
-            if not math.isfinite(number32) or (number32 == 0.0 and parsed != 0):
-                return None
-    except (ValueError, OverflowError, DecimalException, TypeError, struct.error):
+        exact = abs(Fraction(parsed))
+    except (ValueError, OverflowError, ZeroDivisionError, TypeError):
         return None
-    return number
+    # Ties-to-even: 2^-150 / 2^-1075 round to 0, the overflow midpoint rounds to inf.
+    if exact <= underflow_tie or exact >= overflow_tie:
+        return None
+    return str(parsed)
 
 
 def _numeric_bindings(values: List[Any], col_type: str) -> Tuple[List[Any], Optional[str]]:
@@ -215,8 +226,8 @@ def _numeric_bindings(values: List[Any], col_type: str) -> Tuple[List[Any], Opti
         return bound, cast
     float_type = "FLOAT" if base in {"FLOAT", "REAL"} else "DOUBLE"
     bound = [item for item in (_float_param(v, float_type) for v in values) if item is not None]
-    # A 32-bit column must compare against a 32-bit value, not a DOUBLE.
-    return bound, ("FLOAT" if float_type == "FLOAT" else None)
+    # Single rounding in DuckDB, directly to the column's own width.
+    return bound, float_type
 
 
 def _boolean_param(value: Any) -> Optional[bool]:

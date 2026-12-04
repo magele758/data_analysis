@@ -1021,3 +1021,68 @@ def test_scan_error_path_emits_no_log_records(caplog, capsys):
     assert [r for r in caplog.records if r.name.startswith("app.observability")] == []
     assert capsys.readouterr().out == ""
     assert SECRET not in str(exc_info.value)
+
+
+# ---------------- audit round 5: single rounding for FLOAT/DOUBLE strings ----------------
+
+from app.observability.assertions import _float_param
+
+_F32_CASES = [
+    # (stored SQL literal, whitelist value, expected unexpected_count)
+    ("CAST('7.0064923216240854e-46' AS FLOAT)", "7.0064923216240854e-46", 0),
+    ("CAST('0.0' AS FLOAT)", "7.0064923216240853e-46", 1),
+    ("CAST('0.0' AS FLOAT)", "1e-50", 1),
+    ("CAST('1.0000000596046448' AS FLOAT)", "1.0000000596046448", 0),
+    ("CAST('1.0' AS FLOAT)", "1.0000000596046448", 1),
+]
+
+
+@pytest.mark.parametrize("stored,value,expected", _F32_CASES)
+def test_float32_string_whitelist_rounds_once_operator(stored, value, expected):
+    con = _typed_con("f FLOAT", f"INSERT INTO t3 VALUES ({stored})")
+    row = _suite(con, [{"type": "in_set", "column": "f", "values": [value]}], table="t3")["assertion_results"][0]
+    assert row["unexpected_count"] == expected
+    assert row["passed"] is (expected == 0)
+
+
+def test_float32_boundaries_and_double_underflow_operator():
+    con = _typed_con("f FLOAT", "INSERT INTO t3 VALUES (3.4028234663852886e+38)")
+    res = _suite(con, [
+        {"type": "in_set", "column": "f", "values": [3.4028234663852886e+38]},
+        {"type": "in_set", "column": "f", "values": [3.5e38]},
+    ], table="t3")["assertion_results"]
+    assert [r["unexpected_count"] for r in res] == [0, 1]
+    con = _typed_con("d DOUBLE", "INSERT INTO t3 VALUES (0.0)")
+    row = _suite(con, [{"type": "in_set", "column": "d", "values": ["1e-500"]}], table="t3")["assertion_results"][0]
+    assert row["unexpected_count"] == 1
+
+
+def test_float_param_returns_unrounded_decimal_string():
+    assert _float_param("1.0000000596046448", "FLOAT") == "1.0000000596046448"
+    assert _float_param("-0", "FLOAT") == "0"
+    assert _float_param("7.0064923216240853e-46", "FLOAT") is None
+    assert _float_param("7.0064923216240854e-46", "FLOAT") is not None
+    assert _float_param("1e-500", "DOUBLE") is None
+    assert _float_param("3.5e38", "FLOAT") is None
+    assert _float_param("1e400", "DOUBLE") is None
+
+
+def test_float32_single_rounding_over_rest():
+    session_id = "p2c_r5_float32"
+    con = SessionManager().get_or_create_session(session_id).get_duckdb_conn()
+    con.execute("CREATE OR REPLACE TABLE q_f32 (sub FLOAT, zero FLOAT, near1 FLOAT, one FLOAT)")
+    con.execute(
+        "INSERT INTO q_f32 VALUES (CAST('7.0064923216240854e-46' AS FLOAT), 0.0, "
+        "CAST('1.0000000596046448' AS FLOAT), 1.0)"
+    )
+    rules = [
+        {"type": "in_set", "column": "sub", "values": ["7.0064923216240854e-46"]},
+        {"type": "in_set", "column": "zero", "values": ["7.0064923216240853e-46"]},
+        {"type": "in_set", "column": "near1", "values": ["1.0000000596046448"]},
+        {"type": "in_set", "column": "one", "values": ["1.0000000596046448"]},
+    ]
+    response = _post_quality(session_id, "q_f32", rules)
+    assert response.status_code == 200
+    assert [r["unexpected_count"] for r in response.json()["assertion_results"]] == [0, 1, 0, 1]
+    report, _text = _mcp_report(session_id, "q_f32", rules)
+    assert [r["unexpected_count"] for r in report["assertion_results"]] == [0, 1, 0, 1]
