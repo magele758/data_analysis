@@ -17,7 +17,7 @@ from app.cluster.session_manager import SessionManager
 from app.copilot.insight_engine import discover_insights
 from app.copilot.llm_ranker import rank_insights
 from app.main import app
-from app.mcp_server import discover_business_report, discover_insights as mcp_discover_insights
+from app.mcp_server import detect_automated_insights, discover_business_report, discover_insights as mcp_discover_insights
 from app.operators.business_report import discover_report
 from app.operators.insights.outliers import detect_outliers
 from app.schemas.requests import DecompositionRequest, MetricCompareRequest, SensitivityRequest
@@ -42,7 +42,12 @@ def _heavy_tail_values():
     rng = np.random.default_rng(20240607)
     base = rng.normal(100, 5, 300).round(2).tolist()
     spikes = [150.0, 160.0, 170.0, 180.0, 500.0, 900.0, 2000.0, 5000.0]
-    return base + spikes, len(spikes)
+    return base + spikes, spikes
+
+
+def _hit_injected(outliers, targets, tol=1e-6):
+    values = [item["value"] for item in outliers]
+    return [target for target in targets if any(abs(value - target) <= tol for value in values)]
 
 
 def _session(name):
@@ -84,11 +89,16 @@ def _fill(action):
 def test_mad_detects_more_true_outliers_than_z_score_on_heavy_tails():
     sid = _heavy_session()
     _, injected = _heavy_tail_values()
-    z = detect_outliers(sid, "heavy", "sales", method="z_score")
-    m = detect_outliers(sid, "heavy", "sales", method="mad")
+    z = detect_outliers(sid, "heavy", "sales", method="z_score", top_k=50)
+    m = detect_outliers(sid, "heavy", "sales", method="mad", top_k=50)
     assert m["evaluable"] is True
     assert m["outlier_count"] > z["outlier_count"]
-    assert m["outlier_count"] >= injected
+    assert m["outlier_count"] >= len(injected)
+    z_hit = _hit_injected(z["outliers"], injected)
+    m_hit = _hit_injected(m["outliers"], injected)
+    assert len(m_hit) > len(z_hit)
+    assert len(m_hit) / len(injected) > len(z_hit) / len(injected)
+    assert set(m_hit) == set(injected)
     assert m["baseline_mad"] > 0 and 95 < m["baseline_median"] < 105
     top = m["outliers"][0]
     assert top["value"] == 5000.0 and {"modified_z_score", "deviation_from_median"} <= set(top)
@@ -180,7 +190,19 @@ def test_next_actions_templates_validate_after_caller_fills_placeholders():
         assert model.time.complete_until.isoformat() == "2024-03-01"
     ratio = next(a for a in actions if a["request_template"].get("mode") == "ratio_dimension")
     assert ratio["request_template"]["metric"]["kind"] == "ratio"
+    assert ratio["request_template"]["metric"]["numerator"]
+    assert ratio["request_template"]["metric"]["denominator"]
     assert {"metric.numerator", "metric.denominator"} <= set(ratio["caller_must_fill"])
+    ratio_model = REQUEST_MODELS["decompose_change"].model_validate(_fill(ratio))
+    assert ratio_model.mode == "ratio_dimension"
+    assert ratio_model.metric.kind == "ratio"
+    assert ratio_model.metric.numerator == ratio["request_template"]["metric"]["numerator"]
+    assert ratio_model.metric.denominator == ratio["request_template"]["metric"]["denominator"]
+    broken = _fill(ratio)
+    broken["metric"]["numerator"] = None
+    broken["metric"]["denominator"] = None
+    with pytest.raises(Exception):
+        REQUEST_MODELS["decompose_change"].model_validate(broken)
 
 
 def test_narrative_points_to_next_actions_not_driver_attribution():
@@ -259,6 +281,9 @@ def test_discover_report_excludes_id_columns_and_keeps_continuous_float():
     assert rep["endorsement"]["registered"] is False
     assert rep["context_hints"] == {"guides": [], "metrics": []}
     assert "compare_metric" in rep["notice"] and "ratio_dimension" in rep["notice"]
+    assert "closing_balance" in rep["notice"] and "distinct_count" in rep["notice"]
+    assert "不要使用 decompose_change" in rep["notice"]
+    assert "mode='dimension'" in rep["notice"]
 
 
 def test_discover_report_only_id_numeric_gives_no_metric():
@@ -298,3 +323,145 @@ def test_rest_and_mcp_agree_for_discover_insights_and_report():
 
     out = client.post("/api/v1/insights/outliers", json={"session_id": sid, "dataset_name": "heavy", "metric": "sales", "method": "mad"})
     assert out.status_code == 200 and out.json()["statistics"]["evaluable"] is True
+    mcp_out = json.loads(detect_automated_insights(sid, "heavy", "sales", outlier_method="mad"))
+    assert out.json()["statistics"]["outlier_count"] == mcp_out["insights"]["outliers"]["outlier_count"]
+    assert out.json()["statistics"]["evaluable"] == mcp_out["insights"]["outliers"]["evaluable"]
+    assert out.json()["statistics"]["outliers"] == mcp_out["insights"]["outliers"]["outliers"]
+    assert out.json()["statistics"]["baseline_median"] == mcp_out["insights"]["outliers"]["baseline_median"]
+    assert out.json()["statistics"]["baseline_mad"] == mcp_out["insights"]["outliers"]["baseline_mad"]
+
+    spec = client.get("/openapi.json").json()
+
+    def _schema(path):
+        body = spec["paths"][path]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+        if "$ref" in body:
+            name = body["$ref"].rsplit("/", 1)[-1]
+            body = spec["components"]["schemas"][name]
+        return body
+
+    discover_schema = _schema("/api/v1/insights/discover")
+    report_schema = _schema("/api/v1/reports/discover")
+    assert {"dataset_name", "insights", "insight_graph", "narrative", "next_actions", "caveats", "ranking_method"} <= set(discover_schema["properties"])
+    assert {"columns", "numeric_columns", "suggestions", "periods", "metric_candidates", "time_candidates", "endorsement", "context_hints", "notice"} <= set(report_schema["properties"])
+
+
+def _assert_json_safe(payload):
+    json.dumps(payload, allow_nan=False)
+
+
+def test_discover_report_skips_id_like_sales_and_unparseable_date_name():
+    sid = "p1a_alias_trap"
+    n = 40
+    start = dt.date(2024, 3, 1)
+    _session(sid).register_dataset("trap", pa.table({
+        "sales": list(range(n)),
+        "revenue": [1000.0 + i * 3.5 for i in range(n)],
+        "date": ["not-a-date"] * n,
+        "event_day": [start + dt.timedelta(days=i) for i in range(n)],
+    }))
+    rep = discover_report(sid, "trap")
+    by_metric = {c["column"]: c for c in rep["metric_candidates"]}
+    assert by_metric["sales"]["excluded_as_id"] is True
+    assert rep["suggestions"]["metric"] == "revenue"
+    assert "revenue" in [c["column"] for c in rep["metric_candidates"]]
+    by_time = {c["column"]: c for c in rep["time_candidates"]}
+    assert by_time["date"]["parseable_dates"] == 0
+    assert by_time["event_day"]["parseable_dates"] > 0
+    assert rep["suggestions"]["time_column"] == "event_day"
+    periods = rep["periods"]
+    assert periods is not None
+    for key in ("base_start", "base_end", "current_start", "current_end"):
+        assert periods[key] is not None
+
+
+def test_discover_report_wide_table_keeps_metric_past_column_200():
+    sid = "p1a_wide"
+    n = 24
+    columns = {f"flag_{i:03d}": [i % 2 == 0 for _ in range(n)] for i in range(200)}
+    columns["latency"] = [float(i) + 0.25 for i in range(n)]
+    _session(sid).register_dataset("wide", pa.table(columns))
+    rep = discover_report(sid, "wide")
+    names = [c["column"] for c in rep["metric_candidates"]]
+    assert "latency" in names
+    assert rep["suggestions"]["metric"] == "latency"
+    assert rep["metric_candidates"][0]["excluded_as_id"] is False
+
+
+def test_mad_not_evaluable_for_zero_empty_null_and_inf():
+    sid = "p1a_mad_limits"
+
+    def _check(table_name, column, table):
+        _session(sid).register_dataset(table_name, table)
+        res = detect_outliers(sid, table_name, column, method="mad")
+        assert res["evaluable"] is False
+        assert res["outlier_count"] == 0 and res["outlier_sample_size"] == 0 and res["outliers"] == []
+        _assert_json_safe(res)
+        body = {"session_id": sid, "dataset_name": table_name, "metric": column, "method": "mad"}
+        http = client.post("/api/v1/insights/outliers", json=body)
+        assert http.status_code == 200
+        payload = http.json()
+        assert "found 0 outliers" not in payload["summary_text"]
+        assert "not evaluable" in payload["summary_text"]
+        assert payload["statistics"]["evaluable"] is False
+        _assert_json_safe(payload["statistics"])
+        mcp = json.loads(detect_automated_insights(sid, table_name, column, outlier_method="mad"))
+        assert mcp["insights"]["outliers"]["evaluable"] is False
+        assert mcp["insights"]["outliers"]["outlier_count"] == 0
+        _assert_json_safe(mcp)
+
+    _check("const0", "x", pa.table({"x": [4.0] * 12}))
+    _check("empty", "x", pa.table({"x": pa.array([], type=pa.float64())}))
+    _check("nulls", "x", pa.table({"x": pa.array([None] * 6, type=pa.float64())}))
+    _check("infs", "x", pa.table({"x": [float("inf")] * 5}))
+    inf_res = detect_outliers(sid, "infs", "x", method="mad")
+    assert inf_res["baseline_mean"] is None and inf_res["baseline_std"] is None
+    assert inf_res["baseline_median"] is None and inf_res["baseline_mad"] is None
+    assert any("non_finite_dropped" in c for c in inf_res["evidence"]["caveats"])
+    const_res = detect_outliers(sid, "const0", "x", method="mad")
+    assert const_res["baseline_mad"] == 0.0 and const_res["baseline_median"] == 4.0
+    assert const_res["baseline_mean"] == 4.0 and const_res["baseline_std"] is None
+
+
+def test_mad_keeps_source_values_when_metric_is_named_mod_z():
+    sid = "p1a_mod_z_name"
+    base = np.random.default_rng(9).normal(10, 1, 40).round(2).tolist()
+    values = base + [100.0, -80.0]
+    _session(sid).register_dataset("named", pa.table({
+        "_mod_z": values,
+        "region": ["east"] * len(values),
+    }))
+    res = detect_outliers(sid, "named", "_mod_z", dimension_cols=["region"], method="mad")
+    assert res["evaluable"] is True
+    reported = {item["value"] for item in res["outliers"]}
+    assert {100.0, -80.0} <= reported
+    for item in res["outliers"]:
+        assert item["dimensions"]["region"] == "east"
+        if item["value"] in (100.0, -80.0):
+            assert abs(item["deviation_from_median"] - (item["value"] - res["baseline_median"])) < 0.02
+            assert item["value"] != item["modified_z_score"]
+    _assert_json_safe(res)
+
+    _session(sid).register_dataset("absname", pa.table({"_abs_mod_z": values}))
+    other = detect_outliers(sid, "absname", "_abs_mod_z", method="mad")
+    assert {100.0, -80.0} <= {item["value"] for item in other["outliers"]}
+
+
+def test_evidence_v2_marks_anomaly_truncation_when_count_exceeds_top_k():
+    sid = "p1a_trunc"
+    base = np.random.default_rng(3).normal(0, 1, 60).round(4).tolist()
+    spikes = [40.0 + i for i in range(15)]
+    _session(sid).register_dataset("spikes", pa.table({
+        "region": ["a", "b", "c"] * 25,
+        "amount": base + spikes,
+    }))
+    direct = detect_outliers(sid, "spikes", "amount", method="mad", top_k=10)
+    assert direct["outlier_count"] >= 15
+    assert direct["outlier_sample_size"] == 10
+    rep = discover_insights(sid, "spikes", intent="异常", target_metric="amount", outlier_method="mad")
+    anomalies = [item for item in rep["insights"] if item["type"] == "anomaly"]
+    assert anomalies
+    trunc = anomalies[0]["evidence_v2"]["truncation"]
+    assert trunc["truncated"] is True
+    assert trunc["returned_samples"] == 10
+    assert trunc["total_outliers"] == direct["outlier_count"]
+    assert trunc["total_outliers"] > trunc["returned_samples"]

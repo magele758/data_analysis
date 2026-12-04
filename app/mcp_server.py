@@ -244,7 +244,7 @@ def detect_automated_insights(
             session_id, dataset_name, time_col, metric, group_col=group_col
         )
 
-    return json.dumps({"status": "success", "insights": insights}, ensure_ascii=False)
+    return json.dumps({"status": "success", "insights": insights}, ensure_ascii=False, allow_nan=False)
 
 @mcp.tool(name="memory_olap_aggregation", description="Fast multi-dimensional OLAP aggregation (Rollup/Cube/Slice&Dice) in memory.")
 def memory_olap_aggregation(
@@ -871,7 +871,7 @@ def import_excel_or_csv(
     }, ensure_ascii=False)
 
 
-@mcp.tool(name='discover_business_report', description='Inspect a session dataset and suggest field mappings and latest comparison windows. Returns ranked metric_candidates/time_candidates (ID-like columns are excluded from the preferred metric), table endorsement status and context_hints (guides and registered metrics). Suggestions are candidates, not business semantics. Ratios, balances and distinct counts are not additive: use compare_metric or decompose_change (mode=ratio_dimension for rate by dimension) for them. Reuse session_id from import/connect. No external writes.')
+@mcp.tool(name='discover_business_report', description="Inspect a session dataset and suggest field mappings and latest comparison windows. Returns ranked metric_candidates/time_candidates (ID-like columns and unparseable time names are excluded from the preferred metric and time column), table endorsement status and context_hints (guides and registered metrics). Suggestions are candidates, not business semantics. closing_balance and distinct_count are not additive: use compare_metric, never decompose_change. ratio may use compare_metric or decompose_change (mode=ratio or mode=ratio_dimension). Additive sum may use decompose_change (mode=dimension). Reuse session_id from import/connect. No external writes.")
 def discover_business_report(session_id: str, dataset_name: str, grain: str = 'month') -> str:
     from app.operators.business_report import discover_report
     return json.dumps(discover_report(session_id,dataset_name,grain),ensure_ascii=False,default=str)

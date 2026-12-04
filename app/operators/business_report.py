@@ -57,17 +57,54 @@ def _is_id_name(name):
     return any(rule.match(name) for rule in _ID_NAME_RULES)
 
 
+def _is_numeric_type(ctype):
+    return bool(_INT_TYPE.match(ctype) or _FLOAT_TYPE.match(ctype))
+
+
+def _is_native_time(ctype):
+    return ctype.startswith('DATE') or ctype.startswith('TIMESTAMP')
+
+
+def _is_text_type(ctype):
+    return ctype.startswith('VARCHAR') or ctype.startswith('CHAR') or ctype in ('TEXT', 'STRING')
+
+
+def _candidate_columns(schema):
+    """Numeric measures and potential time columns, in that order. Booleans and other types stay out
+    so a DOUBLE sitting past column 200 is still profiled."""
+    numeric, temporal, text = [], [], []
+    for row in schema:
+        ctype = row['column_type'].upper()
+        if ctype.startswith('BOOL'):
+            continue
+        if _is_numeric_type(ctype):
+            numeric.append(row)
+        elif _is_native_time(ctype):
+            temporal.append(row)
+        elif _is_text_type(ctype):
+            text.append(row)
+    return numeric + temporal + text
+
+
 def _profile_columns(session_id, table, schema):
-    """One DuckDB scan: non-null rows, distinct values and (for text) date-parse rows per column."""
-    cols = schema[:MAX_PROFILED_COLUMNS]
-    parts = ['COUNT(*) AS total_rows']
-    for i, r in enumerate(cols):
-        q = quote(r['column_name'])
-        parts.append(f'COUNT({q}) AS n{i}')
-        parts.append(f'COUNT(DISTINCT {q}) AS d{i}')
-        if r['column_type'].upper().startswith('VARCHAR'):
-            parts.append(f'COUNT(TRY_CAST({q} AS DATE)) AS p{i}')
-    return _query(session_id, f"SELECT {', '.join(parts)} FROM {table}")[0], cols
+    """Profile every numeric and potential time column. Batch only when the candidate set itself exceeds 200."""
+    cols = _candidate_columns(schema)
+    if not cols:
+        return _query(session_id, f'SELECT COUNT(*) AS total_rows FROM {table}')[0], []
+    stats = {}
+    for start in range(0, len(cols), MAX_PROFILED_COLUMNS):
+        batch = cols[start:start + MAX_PROFILED_COLUMNS]
+        parts = ['COUNT(*) AS total_rows'] if start == 0 else []
+        for offset, row in enumerate(batch):
+            i = start + offset
+            q = quote(row['column_name'])
+            ctype = row['column_type'].upper()
+            parts.append(f'COUNT({q}) AS n{i}')
+            parts.append(f'COUNT(DISTINCT {q}) AS d{i}')
+            if _is_native_time(ctype) or _is_text_type(ctype):
+                parts.append(f'COUNT(TRY_CAST({q} AS DATE)) AS p{i}')
+        stats.update(_query(session_id, f"SELECT {', '.join(parts)} FROM {table}")[0])
+    return stats, cols
 
 
 def _rank_candidates(schema, stats, cols):
@@ -97,20 +134,29 @@ def _rank_candidates(schema, stats, cols):
                 reasons.append('疑似ID列（列名规则）' if by_name else f'疑似ID列（整型且不同值占比≥{ID_DISTINCT_RATIO:.0%}）')
             metric.append({'column': name, 'type': r['column_type'], 'score': round(score, 4), 'reason': '；'.join(reasons),
                            'excluded_as_id': excluded, 'non_null_rows': nn, 'distinct_count': dist})
-        elif ctype.startswith('DATE') or ctype.startswith('TIMESTAMP') or ctype.startswith('VARCHAR'):
-            if ctype.startswith('VARCHAR'):
-                parsed = stats.get(f'p{i}') or 0
-                ratio = parsed / nn if nn else 0
-                if ratio < 0.9:
-                    continue
-                score, reason = 0.5 * ratio, f'文本列，{ratio:.0%} 可解析为日期'
+        elif _is_native_time(ctype) or _is_text_type(ctype):
+            parsed = int(stats.get(f'p{i}') or 0)
+            named_time = name.lower() in time_lower
+            if _is_native_time(ctype):
+                if parsed > 0:
+                    score, reason = 0.9, '日期/时间类型，且有可解析日期'
+                else:
+                    score, reason = 0.05, '日期/时间类型，但可解析日期行数为 0'
             else:
-                score, reason = 0.8, '日期/时间类型'
-            if name.lower() in time_lower:
-                score += 0.2; reason += '；列名匹配常见时间字段'
-            time.append({'column': name, 'type': r['column_type'], 'score': round(score, 4), 'reason': reason})
+                ratio = parsed / nn if nn else 0
+                if parsed > 0 and ratio >= 0.9:
+                    score, reason = 0.55 * ratio, f'文本列，{ratio:.0%} 可解析为日期'
+                elif named_time:
+                    score, reason = 0.05, f'列名像时间字段，但可解析日期行数为 {parsed}'
+                else:
+                    continue
+            if named_time and parsed > 0:
+                score += 0.15
+                reason += '；列名匹配常见时间字段'
+            time.append({'column': name, 'type': r['column_type'], 'score': round(score, 4), 'reason': reason,
+                         'parseable_dates': parsed})
     metric.sort(key=lambda x: -x['score'])
-    time.sort(key=lambda x: -x['score'])
+    time.sort(key=lambda x: ((x.get('parseable_dates') or 0) > 0, x['score']), reverse=True)
     return metric, time
 
 
@@ -161,10 +207,10 @@ def discover_report(session_id, dataset_name, grain='month'):
         'sales':['sales','revenue','销售额','收入','amount','金额'], 'cost':['cogs','成本','销售成本'],
         'order':['order_id','订单号','订单编号']}
     suggestions={k:next((n for a in values for n in names if n.lower()==a.lower()),None) for k,values in aliases.items()}
-    if suggestions['metric'] and _is_id_name(suggestions['metric']):
-        suggestions['metric'] = None
-    suggestions['metric']=suggestions['metric'] or (usable[0]['column'] if usable else None)
-    suggestions['time_column']=suggestions['time_column'] or (time_candidates[0]['column'] if time_candidates else None)
+    # Alias hits only add score inside _rank_candidates. They must not override excluded_as_id or an unparseable name.
+    suggestions['metric'] = usable[0]['column'] if usable else None
+    parseable_time = [c for c in time_candidates if (c.get('parseable_dates') or 0) > 0]
+    suggestions['time_column'] = parseable_time[0]['column'] if parseable_time else None
     periods=None
     if suggestions['time_column']:
         col=quote(suggestions['time_column'])
@@ -174,8 +220,12 @@ def discover_report(session_id, dataset_name, grain='month'):
     return {'columns':schema,'numeric_columns':numeric,'suggestions':suggestions,'periods':periods,
         'metric_candidates':metric_candidates,'time_candidates':time_candidates,
         'endorsement':_endorsement(session_id,dataset_name),'context_hints':_context_hints(session_id,dataset_name),
-        'notice':'字段匹配只是候选，请确认业务含义；疑似ID/编号列已排除出首选指标。默认比较最新有记录期间与前一期；最新期间可能不完整。generate_business_report 的报告指标按SUM计算，比例/余额/去重人数不能直接相加：'
-                 '这类非可加指标请走 compare_metric 或 decompose_change（比率按维度拆解用 mode=ratio_dimension），并显式提供 time.complete_until 完整性水位。'}
+        'notice':'字段匹配只是候选，请确认业务含义；疑似ID/编号列已排除出首选指标。默认比较最新有记录期间与前一期；最新期间可能不完整。'
+                 'generate_business_report 的报告指标按 SUM 计算，只适用于可加流量（sum）。'
+                 '余额（closing_balance）与去重人数（distinct_count）不可相加分解，应走 compare_metric，不要使用 decompose_change。'
+                 "比率（ratio）可走 compare_metric，或 decompose_change(mode='ratio' | 'ratio_dimension')。"
+                 "可加流量（sum）可走 decompose_change(mode='dimension')。"
+                 '请显式提供 time.complete_until 完整性水位。'}
 
 
 def generate_business_report(req: BusinessReportRequest):

@@ -134,7 +134,7 @@ DATA_AGENT_MCP_TRANSPORT=streamable-http .venv/bin/python -m app.mcp_server
 
 `discover_insights` 新增 `outlier_method`（`z_score` 默认、`iqr`、`mad`，非法值 REST 返回 4xx），MAD 不可评估时记入 `caveats`。每条洞察保留 `evidence` 并新增 `evidence_v2`（`schema_version=2.0`，`causal_claim=false`）。顶层新增 `next_actions`：`compare_metric`、`decompose_change`（`mode=dimension`，存在多度量或率语义时另给 `mode=ratio_dimension`）、`analyze_sensitivity`（`method=mad`）的请求模板。模板固定 `time.completeness='strict'`、`time.complete_until=null`；窗口起止日期与 `time.complete_until` 水位列在 `caller_must_fill`，引擎不会代填，调用方补齐后才能通过 `MetricCompareRequest` / `DecompositionRequest` / `SensitivityRequest` 校验。
 
-`discover_report`（`/api/v1/reports/discover`、`discover_business_report`）新增 `metric_candidates`、`time_candidates`、`endorsement`、`context_hints`；疑似 ID 列（列名 `id`/`*_id`/`id_*`/`*_no`/`*_code`/编号/序号/主键，或整型且非空≥10 行、不同值占比≥0.95）不会成为首选指标，连续浮点指标不受基数规则影响。比例、余额、去重人数等非可加指标请走 `compare_metric` / `decompose_change`（比率按维度拆解用 `mode=ratio_dimension`）。
+`discover_report`（`/api/v1/reports/discover`、`discover_business_report`）新增 `metric_candidates`、`time_candidates`、`endorsement`、`context_hints`；疑似 ID 列（列名 `id`/`*_id`/`id_*`/`*_no`/`*_code`/编号/序号/主键，或整型且非空≥10 行、不同值占比≥0.95）不会成为首选指标，连续浮点指标不受基数规则影响。列名别名只加分，不能覆盖 `excluded_as_id`。时间列按 `COUNT(TRY_CAST(col AS DATE))` 的可解析行数排序，`suggestions.time_column` 只选 `parseable_dates` > 0 的最高分候选（原生 DATE/TIMESTAMP 高于可解析文本；不可解析的文本列 `date` 不会盖过有效 DATE 列）。数值列和时间列先筛选再统计，不因总列数超过 200 漏掉后面的度量。余额（`closing_balance`）与去重人数（`distinct_count`）应走 `compare_metric`，不可相加分解，不要指向 `decompose_change`。比率（`ratio`）可走 `compare_metric` 或 `decompose_change`（`mode=ratio` 或 `mode=ratio_dimension`）。可加流量（`sum`）可走 `decompose_change`（`mode=dimension`）。
 
 ---
 

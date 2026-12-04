@@ -30,9 +30,21 @@ def detect_outliers(
     df = con.execute(sql).df()
     rows_used = int(len(df))
 
-    vals = df[metric].values
-    mean_v = float(np.mean(vals)) if rows_used else 0.0
-    std_v = float(np.std(vals)) if rows_used else 0.0
+    vals = df[metric].to_numpy(dtype=float, copy=True) if rows_used else np.array([], dtype=float)
+    finite_mask = np.isfinite(vals) if rows_used else np.array([], dtype=bool)
+    finite_vals = vals[finite_mask] if rows_used else vals
+    has_finite = bool(finite_vals.size)
+    non_finite_dropped = int(rows_used - int(finite_vals.size))
+    # Mean/std use finite values so Inf/NaN never leak into the JSON payload.
+    if rows_used and non_finite_dropped == 0:
+        mean_v = float(np.mean(vals))
+        std_v = float(np.std(vals))
+    elif has_finite:
+        mean_v = float(np.mean(finite_vals))
+        std_v = float(np.std(finite_vals))
+    else:
+        mean_v = 0.0 if not rows_used else None
+        std_v = 0.0 if not rows_used else None
     outlier_rows = []
     extra: Dict[str, Any] = {}
     extra_caveats: List[str] = []
@@ -81,41 +93,78 @@ def detect_outliers(
 
     elif method.lower() == "mad":
         # Modified z-score (Iglewicz-Hoaglin): 0.6745 * |x - median| / MAD, MAD = median(|x - median|).
-        median_v = float(np.median(vals)) if rows_used else 0.0
-        mad_v = float(np.median(np.abs(vals - median_v))) if rows_used else 0.0
-        if rows_used == 0 or mad_v == 0.0:
-            # A constant column or >=50% identical values has no robust scale. Never report "0 outliers" as if it passed.
+        # Scores stay on NumPy arrays. Never write _mod_z / _abs_mod_z back onto df: the metric column may use those names.
+        if non_finite_dropped:
+            extra_caveats.append(
+                f"Dropped {non_finite_dropped} non-finite values (NaN/Inf) before MAD and baseline statistics; non_finite_dropped={non_finite_dropped}."
+            )
+        if has_finite:
+            mean_v = float(np.mean(finite_vals))
+            std_v = float(np.std(finite_vals))
+            median_v = float(np.median(finite_vals))
+            mad_v = float(np.median(np.abs(finite_vals - median_v)))
+        else:
+            mean_v = std_v = median_v = mad_v = None
+        mad_ok = has_finite and mad_v is not None and mad_v != 0.0 and bool(np.isfinite(mad_v))
+        if not mad_ok:
             population_count = 0
-            reason = "no non-null rows" if rows_used == 0 else "MAD=0 (constant column or >=50% identical values)"
+            if rows_used == 0:
+                reason = "no non-null rows"
+            elif not has_finite:
+                reason = "no finite values"
+            elif mad_v == 0.0:
+                reason = "MAD=0 (constant column or >=50% identical values)"
+            else:
+                reason = "MAD is not finite"
             extra_caveats.append(
                 f"MAD outlier detection is not evaluable: {reason}; 不可评估, outlier_count=0 does not mean the column is clean. Try method='iqr' or 'z_score'."
             )
-            extra = {"evaluable": False, "baseline_median": round(median_v, 6), "baseline_mad": 0.0}
+            # Not evaluable: do not publish a scale. Mean/median stay only when finite values exist; std stays unset.
+            std_v = None
+            extra = {
+                "evaluable": False,
+                "baseline_median": None if not has_finite else round(float(median_v), 6),
+                "baseline_mad": 0.0 if has_finite else None,
+            }
+            if not has_finite:
+                mean_v = None
         else:
-            mod_z = 0.6745 * (vals - median_v) / mad_v
-            df["_mod_z"] = mod_z
-            df["_abs_mod_z"] = np.abs(mod_z)
-            outliers_df = df[df["_abs_mod_z"] >= threshold].sort_values(by="_abs_mod_z", ascending=False)
-            population_count = int(len(outliers_df))
-            for _, r in outliers_df.head(top_k).iterrows():
+            mod_z = np.full(vals.shape, np.nan, dtype=float)
+            mod_z[finite_mask] = 0.6745 * (vals[finite_mask] - median_v) / mad_v
+            abs_mod_z = np.abs(mod_z)
+            hit = np.flatnonzero(np.isfinite(abs_mod_z) & (abs_mod_z >= threshold))
+            order = hit[np.argsort(-abs_mod_z[hit], kind="mergesort")]
+            population_count = int(hit.size)
+            for idx in order[:top_k]:
+                row = df.iloc[int(idx)]
+                value = float(row[metric])
                 item = {
-                    "value": float(r[metric]),
-                    "modified_z_score": round(float(r["_mod_z"]), 2),
-                    "deviation_from_median": round(float(r[metric] - median_v), 2),
+                    "value": value,
+                    "modified_z_score": round(float(mod_z[int(idx)]), 2),
+                    "deviation_from_median": round(value - float(median_v), 2),
                 }
                 if dimension_cols:
-                    item["dimensions"] = {d: str(r[d]) for d in dimension_cols}
+                    item["dimensions"] = {d: str(row[d]) for d in dimension_cols}
                 outlier_rows.append(item)
-            extra = {"evaluable": True, "baseline_median": round(median_v, 6), "baseline_mad": round(mad_v, 6)}
+            extra = {"evaluable": True, "baseline_median": round(float(median_v), 6), "baseline_mad": round(float(mad_v), 6)}
             extra_caveats.append("MAD uses modified z-score 0.6745*|x-median|/MAD; robust to heavy tails.")
 
     if method.lower() not in {"z_score", "iqr", "isolation_forest", "mad"}:
         population_count = 0
+
+    def _json_num(value, digits):
+        if value is None:
+            return None
+        number = float(value)
+        if not np.isfinite(number):
+            return None
+        return round(number, digits)
+
     return {
         "metric": metric,
         "method": method,
-        "baseline_mean": round(mean_v, 2),
-        "baseline_std": round(std_v, 2),
+        "baseline_mean": _json_num(mean_v, 2),
+        "baseline_std": _json_num(std_v, 2),
         "outlier_count": int(population_count),
         "outlier_sample_size": len(outlier_rows),
         "outliers": outlier_rows,

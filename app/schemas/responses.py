@@ -128,3 +128,31 @@ class OntologyCommitmentResponse(BaseModel):
     violations: List[Dict[str, Any]] = Field(default_factory=list)
     checked_objects: List[str] = Field(default_factory=list)
     checked_links: List[str] = Field(default_factory=list)
+
+
+class InsightDiscoverResponse(BaseModel):
+    """OpenAPI body for POST /api/v1/insights/discover. Nested operator payloads stay open dicts."""
+    dataset_name: str
+    intent: Optional[str] = None
+    actions_run: List[str]
+    total_insights: int
+    insights: List[Dict[str, Any]]
+    insight_graph: Dict[str, Any]
+    narrative: Dict[str, Any]
+    next_actions: List[Dict[str, Any]]
+    caveats: List[Dict[str, Any]]
+    ranking_method: str
+    ranking_caveat: Optional[str] = None
+
+
+class ReportDiscoverResponse(BaseModel):
+    """OpenAPI body for POST /api/v1/reports/discover."""
+    columns: List[Dict[str, Any]]
+    numeric_columns: List[str]
+    suggestions: Dict[str, Any]
+    periods: Optional[Dict[str, Any]] = None
+    metric_candidates: List[Dict[str, Any]]
+    time_candidates: List[Dict[str, Any]]
+    endorsement: Dict[str, Any]
+    context_hints: Dict[str, Any]
+    notice: str

@@ -261,10 +261,53 @@ def _evidence_v2(session_id, dataset_name, insight, src, params, tcol, profile) 
             "Metric additivity is not verified; confirm semantics before using compare_metric or decompose_change.",
         ],
         warnings=caveats,
-        truncation={"truncated": False, "outlier_sample_limit": 10},
+        truncation=_truncation_block(insight),
         sql=[str(q) for q in (src.get("sql") or [])],
         duration_ms=duration,
     )
+
+
+def _truncation_block(insight: Dict[str, Any]) -> Dict[str, Any]:
+    """Report whether the operator returned a sample of a larger population."""
+    payload = insight.get("evidence") if isinstance(insight.get("evidence"), dict) else {}
+    itype = insight.get("type")
+    block: Dict[str, Any] = {"truncated": False, "outlier_sample_limit": 10, "returned_samples": None}
+    if itype == "anomaly":
+        sample = payload.get("outliers") or []
+        total = int(payload.get("outlier_count") or 0)
+        returned = payload.get("outlier_sample_size")
+        if returned is None:
+            returned = len(sample)
+        returned = int(returned)
+        block.update({
+            "truncated": bool(total > returned),
+            "returned_samples": returned,
+            "total_outliers": total,
+        })
+    elif itype == "dominance":
+        shown = payload.get("top_contributors") or []
+        total = int(payload.get("total_categories") or 0)
+        returned = len(shown)
+        block.update({
+            "truncated": bool(total > returned),
+            "returned_samples": returned,
+            "total_categories": total,
+        })
+    elif itype == "trend":
+        preview = payload.get("series_preview") or []
+        nested = payload.get("evidence") if isinstance(payload.get("evidence"), dict) else {}
+        returned = len(preview)
+        raw_total = nested.get("rows_used")
+        try:
+            total = int(raw_total) if raw_total is not None else returned
+        except (TypeError, ValueError):
+            total = returned
+        block.update({
+            "truncated": bool(total > returned),
+            "returned_samples": returned,
+            "total_rows": total,
+        })
+    return block
 
 
 def _next_time_template(time_col: Optional[str]) -> Dict[str, Any]:

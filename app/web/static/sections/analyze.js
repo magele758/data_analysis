@@ -1074,6 +1074,13 @@
       band.appendChild(cell);
     });
     if (band.childNodes.length) resultEl.appendChild(band);
+    if (data.statistics && data.statistics.evaluable === false) {
+      var unevaluable = el('div', 'sec-analyze-error');
+      unevaluable.setAttribute('role', 'alert');
+      unevaluable.appendChild(el('div', 'sec-analyze-error-label', '不可评估'));
+      unevaluable.appendChild(el('p', 'sec-analyze-summary', '该方法在当前指标上不可评估（MAD=0 或没有有限数值）。不能把结果解读为检出 0 个异常。'));
+      resultEl.appendChild(unevaluable);
+    }
     if (data.summary_text) {
       var summary = el('section', 'sec-analyze-block result-conclusion');
       summary.appendChild(el('h4', 'sec-analyze-block-title', '分析结论'));
