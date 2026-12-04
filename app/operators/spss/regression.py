@@ -1,5 +1,6 @@
 import contextlib
 import math
+import uuid
 from typing import Dict, Any, List, Optional
 import duckdb
 import numpy as np
@@ -8,7 +9,7 @@ import statsmodels.api as sm
 from statsmodels.stats.stattools import durbin_watson, jarque_bera
 from app.cluster.session_manager import SessionManager
 from app.engine.evidence import Stopwatch, evidence
-from app.engine.sql_guard import safe_columns, safe_table_ref
+from app.engine.sql_guard import safe_columns, safe_ident, safe_table_ref
 
 _MAX_REGRESSORS = 40
 _MAX_CELLS = 5_000_000
@@ -130,6 +131,13 @@ def _fit_ridge(features: np.ndarray, target: np.ndarray, alpha: Optional[float])
     if not (np.isfinite(intercept) and np.isfinite(raw).all() and np.isfinite(std_betas).all() and np.isfinite(r2)):
         raise ValueError("Ridge regression result is not numerically representable; rescale or aggregate the data first.")
 
+    # The reported original-scale model must reproduce finite predictions on every training row.
+    with np.errstate(all="ignore"):
+        xb = features @ raw
+        original_pred = intercept + xb
+    if not (np.isfinite(xb).all() and np.isfinite(original_pred).all()):
+        raise ValueError("Ridge regression result is not numerically representable; rescale or aggregate the data first.")
+
     # Original-scale intercept subtracts B·center. A center that is huge next to the
     # column scale cancels when users reconstruct predictions as intercept + X @ B.
     large_offset = False
@@ -143,7 +151,6 @@ def _fit_ridge(features: np.ndarray, target: np.ndarray, alpha: Optional[float])
     if large_offset:
         with np.errstate(all="ignore"):
             standardized_pred = (np.asarray(model.predict(scaled), dtype=float) * y_scale + y_mean) * target_scale
-            original_pred = intercept + features @ raw
             denom = np.maximum(np.abs(standardized_pred), 1.0)
             relative = np.abs(original_pred - standardized_pred) / denom
             offset_relative_error = float(np.max(relative)) if relative.size else 0.0
@@ -256,16 +263,38 @@ class _ResultCleared(Exception):
     """A concurrent register/query on the shared connection cleared our open result."""
 
 
-def _scan_once(c, count_sql: str, sql: str, max_rows: int):
+def _ascii_lower(name: str) -> str:
+    """DuckDB identifier folding: only ASCII letters are case-insensitive."""
+    return "".join(chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch for ch in name)
+
+
+def _scan_once(c, table_ref: str, all_vars: List[str], max_rows: int):
+    """COUNT(*) then bounded SELECT using per-attempt unique aliases.
+
+    A concurrent unlocked query on a shared connection can replace our open result between
+    execute() and fetch. Every alias carries a random nonce, so a foreign result set can
+    never match and is retried instead of being returned as if it were our table.
+    """
+    nonce = uuid.uuid4().hex[:12]
+    cnt_alias = f"__reg_cnt_{nonce}"
+    col_aliases = [f"__reg_{nonce}_{i}" for i in range(len(all_vars))]
+    count_sql = f'SELECT COUNT(*) AS "{cnt_alias}" FROM {table_ref}'
+    cols = ", ".join(f'{safe_ident(col)} AS "{alias}"' for col, alias in zip(all_vars, col_aliases))
+    sql = f"SELECT {cols} FROM {table_ref} LIMIT {max_rows + 1}"
     try:
-        row = c.execute(count_sql).fetchone()
-        if row is None:
+        res = c.execute(count_sql)
+        row = res.fetchone()
+        if row is None or len(row) != 1:
+            raise _ResultCleared()
+        description = getattr(res, "description", None) or getattr(c, "description", None)
+        if description is not None and [d[0] for d in description] != [cnt_alias]:
             raise _ResultCleared()
         if int(row[0]) > max_rows:
             raise ValueError(_CELL_CAP_MESSAGE)
         raw = c.execute(sql).df()
-        if raw is None:
+        if raw is None or list(raw.columns) != col_aliases:
             raise _ResultCleared()
+        raw.columns = list(all_vars)
         return raw
     except ValueError:
         raise
@@ -276,45 +305,55 @@ def _scan_once(c, count_sql: str, sql: str, max_rows: int):
 
 
 def _find_dataset_meta(sess, dataset_name: str):
+    """Latest registration wins among case-variant names (matches the main-connection view)."""
     datasets = getattr(sess, "datasets", None) or {}
-    meta = datasets.get(dataset_name)
-    if meta is None:
-        meta = next((m for k, m in datasets.items() if k.lower() == dataset_name.lower()), None)
-    return meta
+    target = _ascii_lower(dataset_name)
+    best, best_key = None, None
+    for idx, (key, meta) in enumerate(datasets.items()):
+        if _ascii_lower(key) != target:
+            continue
+        rank = (getattr(meta, "loaded_at", 0.0), idx)
+        if best_key is None or rank > best_key:
+            best, best_key = meta, rank
+    return best
 
 
-def _has_temp_view(con, dataset_name: str) -> bool:
+def _has_temp_object(con, dataset_name: str) -> bool:
+    """True when a temporary view or table may shadow a same-named persistent table."""
+    target = _ascii_lower(dataset_name)
     try:
-        row = con.execute(
-            "SELECT 1 FROM duckdb_views() WHERE temporary AND lower(view_name) = lower(?)",
-            [dataset_name],
-        ).fetchone()
+        for query in (
+            "SELECT view_name FROM duckdb_views() WHERE temporary",
+            "SELECT table_name FROM duckdb_tables() WHERE temporary",
+        ):
+            if any(_ascii_lower(str(r[0])) == target for r in con.execute(query).fetchall()):
+                return True
     except Exception:
-        return True  # cannot tell: stay on the shared connection, which resolves every view
-    return row is not None
+        return True  # cannot tell: stay on the shared connection, which resolves every object
+    return False
 
 
-def _scan_retrying(open_target, count_sql: str, sql: str, max_rows: int, close: bool):
+def _scan_retrying(open_target, table_ref: str, all_vars: List[str], max_rows: int, close: bool):
     for attempt in range(_SCAN_RETRIES):
         target = open_target()
         try:
-            return _scan_once(target, count_sql, sql, max_rows)
+            return _scan_once(target, table_ref, all_vars, max_rows)
         except _ResultCleared:
             if attempt == _SCAN_RETRIES - 1:
-                raise
+                raise RuntimeError("Concurrent session query interrupted regression scan; please retry.")
         finally:
             if close:
                 target.close()
 
 
-def _scan_table(sess, con, dataset_name: str, count_sql: str, sql: str, max_rows: int):
+def _scan_table(sess, con, dataset_name: str, table_ref: str, all_vars: List[str], max_rows: int):
     """COUNT(*) then bounded SELECT, serialized with register_dataset/run_duckdb_sql.
 
     The whole scan holds sess._lock. Registered views shadow same-named persistent tables:
     a dataset in sess.datasets is re-registered zero-copy on an independent cursor; a
-    connection-local view made by con.register() is read on the shared connection (a cursor
-    cannot see it); anything else is a persistent table read on a cursor. A cleared or None
-    result (a concurrent call on the shared connection) is retried.
+    connection-local view or temp table/view is read on the shared connection (a cursor
+    cannot see it); anything else is a persistent table read on a cursor. A cleared, None or
+    foreign (nonce-mismatched) result from a concurrent call is retried.
     """
     lock = getattr(sess, "_lock", None)
     with lock if lock is not None else contextlib.nullcontext():
@@ -329,13 +368,13 @@ def _scan_table(sess, con, dataset_name: str, count_sql: str, sql: str, max_rows
                         cur.close()
                         raise
                     return cur
-                return _scan_retrying(open_cursor, count_sql, sql, max_rows, close=True)
-            if not _has_temp_view(con, dataset_name):
+                return _scan_retrying(open_cursor, table_ref, all_vars, max_rows, close=True)
+            if not _has_temp_object(con, dataset_name):
                 try:
-                    return _scan_retrying(con.cursor, count_sql, sql, max_rows, close=True)
+                    return _scan_retrying(con.cursor, table_ref, all_vars, max_rows, close=True)
                 except duckdb.CatalogException:
                     pass
-        return _scan_retrying(lambda: con, count_sql, sql, max_rows, close=False)
+        return _scan_retrying(lambda: con, table_ref, all_vars, max_rows, close=False)
 
 
 def run_spss_regression(
@@ -366,7 +405,7 @@ def run_spss_regression(
     width = len(independent_vars) + 1
     max_rows = _MAX_CELLS // width
     sql = f"SELECT {cols_sql} FROM {table_ref} LIMIT {max_rows + 1}"
-    raw = _scan_table(sess, con, dataset_name, f"SELECT COUNT(*) FROM {table_ref}", sql, max_rows)
+    raw = _scan_table(sess, con, dataset_name, table_ref, all_vars, max_rows)
     if len(raw) > max_rows:
         raise ValueError(_CELL_CAP_MESSAGE)
     # Use the fetched row count so rows_scanned == rows_used + nulls_dropped under concurrent writes.

@@ -795,3 +795,112 @@ def test_ridge_huge_target_scales_without_overflow(regression_session):
     slope = _slope_of(report)
     assert np.isfinite(intercept) and np.isfinite(slope)
     assert np.isfinite(intercept + slope)
+
+
+# ---------------- focused fix: shadowing, case variants, nonce isolation, Ridge prediction ----------------
+
+def _line_frame(n, slope, intercept=3.0):
+    x = np.arange(n, dtype=float)
+    return pd.DataFrame({"x": x, "y": slope * x + intercept + 0.1 * np.sin(x)})
+
+
+def _ridge_or_ols(session, name, model_type):
+    return run_spss_regression(
+        session_id=session.session_id, dataset_name=name, dependent_var="y",
+        independent_vars=["x"], model_type=model_type, alpha=1e-6 if model_type == "ridge" else None,
+    )
+
+
+@pytest.mark.parametrize("model_type", ["ols", "ridge"])
+def test_temp_table_shadows_same_named_persistent_table(regression_session, model_type):
+    con = regression_session.get_duckdb_conn()
+    con.register("_persisted_src", _line_frame(8, -3.0))
+    con.register("_temp_src", _line_frame(5, 2.0))
+    con.execute("CREATE TABLE shadowed AS SELECT * FROM _persisted_src")
+    con.execute("CREATE TEMP TABLE shadowed AS SELECT * FROM _temp_src")
+    report = _ridge_or_ols(regression_session, "Shadowed", model_type)
+    assert report["rows_used"] == 5
+    assert 1.8 < _slope_of(report) < 2.2
+
+
+@pytest.mark.parametrize("model_type", ["ols", "ridge"])
+def test_case_variant_registration_latest_wins(regression_session, model_type):
+    import pyarrow as pa
+
+    def register(name, slope):
+        regression_session.register_dataset(name, pa.Table.from_pandas(_line_frame(12, slope)))
+
+    register("CaseFold", 2.0)
+    register("casefold", -7.0)
+    assert -7.2 < _slope_of(_ridge_or_ols(regression_session, "CaseFold", model_type)) < -6.8
+    register("CaseFold", 5.0)
+    for name in ("casefold", "CaseFold"):
+        assert 4.8 < _slope_of(_ridge_or_ols(regression_session, name, model_type)) < 5.2
+
+
+@pytest.mark.parametrize("model_type", ["ols", "ridge"])
+def test_nonce_aliases_reject_foreign_result_from_interleaved_query(regression_session, model_type):
+    con = regression_session.get_duckdb_conn()
+    con.register("mine", _line_frame(8, 2.0))
+    con.register("foreign_t", _line_frame(12, -7.0))
+    session = SessionManager().get_session(regression_session.session_id)
+    injected = {"count": 0, "data": 0}
+
+    class Handle:
+        def execute(self, sql, *args):
+            if "__reg_cnt_" in sql and not injected["count"]:
+                injected["count"] += 1
+                con.execute(sql)
+                return con.execute('SELECT COUNT(*) AS n FROM foreign_t')  # unlocked foreign query
+            if "LIMIT" in sql and not injected["data"]:
+                injected["data"] += 1
+                con.execute(sql)
+                return con.execute("SELECT x, y FROM foreign_t")
+            return con.execute(sql, *args)
+
+        def cursor(self):
+            return con.cursor()
+
+    session.get_duckdb_conn = lambda: Handle()
+    report = _ridge_or_ols(regression_session, "mine", model_type)
+    assert injected == {"count": 1, "data": 1}
+    assert report["rows_used"] == 8
+    assert 1.8 < _slope_of(report) < 2.2
+
+
+def test_exhausted_scan_retries_raise_instead_of_returning_foreign_rows(regression_session):
+    con = regression_session.get_duckdb_conn()
+    con.register("mine2", _line_frame(8, 2.0))
+    con.register("foreign_t2", _line_frame(12, -7.0))
+    session = SessionManager().get_session(regression_session.session_id)
+
+    class Handle:
+        def execute(self, sql, *args):
+            if "LIMIT" in sql:
+                con.execute(sql)
+                return con.execute("SELECT x, y FROM foreign_t2")
+            return con.execute(sql, *args)
+
+    session.get_duckdb_conn = lambda: Handle()
+    with pytest.raises(RuntimeError, match="Concurrent session query interrupted"):
+        _ridge_or_ols(regression_session, "mine2", "ols")
+
+
+def test_ridge_original_scale_overflow_is_rejected_on_rest_and_mcp(regression_session, http_client):
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+    from app.mcp_server import mcp
+
+    base = _make_table(regression_session, "ridge_overflow", x=[-1.0, 0.0, 1.0], y=[-1.7e308, 1.7e308, 1.7e308])
+    payload = base | {"dependent_var": "y", "independent_vars": ["x"], "model_type": "ridge", "alpha": 0.1}
+    with pytest.raises(ValueError, match="not numerically representable"):
+        run_spss_regression(**payload)
+    response = http_client.post(PATH, json=payload)
+    assert response.status_code == 400, response.text
+
+    async def check_mcp():
+        async with Client(mcp) as client:
+            with pytest.raises(ToolError, match="not numerically representable"):
+                await client.call_tool("spss_regression_analysis", payload)
+
+    asyncio.run(check_mcp())
