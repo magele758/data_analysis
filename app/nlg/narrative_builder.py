@@ -160,6 +160,11 @@ class NarrativeBuilder:
         comparison = result.get('comparison', result.get('original', {}))
         delta = comparison.get('delta')
         change = f"{delta:+,.6g}" if delta is not None else '未定义（请检查分母或有效样本）'
+        if operator == 'decompose_change' and result.get('mode') == 'ratio_dimension':
+            rec = result.get('reconciliation', {})
+            return (f"比率维度拆解（维度：{result.get('dimension')}）：整体率变化 {change}；总组内率效应 {rec.get('total_rate_effect', 0):+,.6g}，"
+                    f"总结构效应 {rec.get('total_mix_effect', 0):+,.6g}，共 {rec.get('total_members', 0)} 个成员。"
+                    "这是中点会计分摊，不是因果证明；各维度分别拆解同一整体率变化，不可跨维度相加。")
         if operator == 'simulate_discount_scenarios':
             return f"折扣情景：覆盖 {result['scenario_selection']['current_orders']} 笔目标订单；固定销量、假设销量下降与多成本案例的维持毛利/保本边界分别返回。稳健性仅针对配置压力及商品检查。改善以原公式毛利为基准；需求弹性未经估计，不能视作收益承诺。"
         if operator == 'audit_discount_orders':

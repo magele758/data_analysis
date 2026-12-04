@@ -892,7 +892,7 @@ def compare_metric_tool(request: MetricCompareRequest) -> dict:
     from app.operators.analytical_tools import compare_metric
     return compare_metric(request)
 
-@mcp.tool(name='decompose_change', description='Independent change decomposition: additive dimension (sum only), numerator/denominator ratio midpoint, or validated hierarchical profit midpoint with field mapping. Returns full reconciliation and Top-K omitted contribution, v2 evidence. Contribution is not causality. Uses the same metric/time contract as compare_metric.')
+@mcp.tool(name='decompose_change', description='Independent change decomposition: additive dimension (sum only), numerator/denominator ratio midpoint, ratio_dimension (any ratio metric by one dimension: exact-midpoint within-member rate effect + denominator-share mix effect; requires ratio metric, dimension and non-negative denominators; accounting allocation not causal; per-dimension results are not additive across dimensions), or validated hierarchical profit midpoint with field mapping. Returns full reconciliation and Top-K omitted contribution, v2 evidence. Contribution is not causality. Uses the same metric/time contract as compare_metric.')
 def decompose_change_tool(request: DecompositionRequest) -> dict:
     from app.operators.analytical_tools import decompose_change
     return decompose_change(request)

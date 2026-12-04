@@ -174,6 +174,7 @@ def decompose_change(req: DecompositionRequest):
           SELECT *,numerator_effect+denominator_effect-({b}/{d}-{a}/{c}) AS reconciliation_error FROM f""")[0]
         ctx.warnings.append('Ratio split is the symmetric midpoint of numerator × reciprocal denominator; linked numerator/denominator changes are not independent causal interventions.')
         return ctx.envelope('decompose_change','ratio_midpoint',{'comparison':comparison,'effects':effects})
+    if req.mode=='ratio_dimension':return _ratio_dimension(req,ctx,comparison)
     # Reuse the same profit implementation as the legacy report, scoped and timezone-normalized.
     t=req.time
     normalized=f'({ctx.cte} SELECT * REPLACE(__da_date AS {quote(t.column)}) FROM data)'
@@ -187,6 +188,62 @@ def decompose_change(req: DecompositionRequest):
     return ctx.envelope('decompose_change','hierarchical_midpoint_profit',{'comparison':comparison,'profit_bridge':bridge,'amount_mismatch_orders':orders},
       {'truncated':bool(orders and orders[0]['total_orders']>len(orders)),'returned':len(orders),'total':orders[0]['total_orders'] if orders else 0})
 
+
+def _ratio_dimension(req, ctx, comparison):
+    """Exact symmetric-midpoint split of a ratio change into within-member rate and denominator-share mix effects."""
+    m=req.metric;dim=quote(req.dimension)
+    num=f'TRY_CAST({quote(m.numerator)} AS DOUBLE)';den=f'TRY_CAST({quote(m.denominator)} AS DOUBLE)'
+    if ctx.query(ctx.cte+f' SELECT COUNT(*) AS n FROM data WHERE {den}<0')[0]['n']:
+        raise ValueError('Denominator must be non-negative (分母须为非负量) for ratio_dimension decomposition')
+    for k in ('base_denominator','current_denominator'):
+        if comparison[k] is None or comparison[k]<=0:
+            raise ValueError('Ratio dimension decomposition undefined for zero aggregate denominator')
+    members=f""", members AS (SELECT CAST({dim} AS VARCHAR) AS member,
+      COALESCE(SUM({num}) FILTER(WHERE __da_period='base'),0.0) AS base_numerator,
+      COALESCE(SUM({num}) FILTER(WHERE __da_period='current'),0.0) AS current_numerator,
+      COALESCE(SUM({den}) FILTER(WHERE __da_period='base'),0.0) AS base_denominator,
+      COALESCE(SUM({den}) FILTER(WHERE __da_period='current'),0.0) AS current_denominator FROM data GROUP BY 1)"""
+    if ctx.query(ctx.cte+members+""" SELECT COUNT(*) AS n FROM members WHERE (base_denominator=0 AND base_numerator<>0)
+      OR (current_denominator=0 AND current_numerator<>0)""")[0]['n']:
+        raise ValueError('Member has zero denominator with non-zero numerator; ratio_dimension requires zero numerator when member denominator is zero')
+    cte=ctx.cte+members+""", active AS (SELECT * FROM members WHERE base_denominator>0 OR current_denominator>0),
+      tot AS (SELECT SUM(base_numerator)/SUM(base_denominator) AS r0,SUM(current_numerator)/SUM(current_denominator) AS r1,
+        SUM(base_denominator) AS d0,SUM(current_denominator) AS d1 FROM active),
+      rates AS (SELECT a.*,a.base_denominator/t.d0 AS base_share,a.current_denominator/t.d1 AS current_share,
+        CASE WHEN a.base_denominator>0 THEN a.base_numerator/a.base_denominator END AS base_rate,
+        CASE WHEN a.current_denominator>0 THEN a.current_numerator/a.current_denominator END AS current_rate,
+        (t.r0+t.r1)/2 AS mid_rate,
+        CASE WHEN a.base_denominator>0 AND a.current_denominator>0 THEN 'retained' WHEN a.current_denominator>0 THEN 'entered' ELSE 'exited' END AS status
+        FROM active a CROSS JOIN tot t),
+      eff AS (SELECT member,base_numerator,current_numerator,base_denominator,current_denominator,base_rate,current_rate,base_share,current_share,
+        CASE WHEN status='retained' THEN (base_share+current_share)/2*(current_rate-base_rate) ELSE 0.0 END AS rate_effect,
+        CASE status WHEN 'retained' THEN (current_share-base_share)*((base_rate+current_rate)/2-mid_rate)
+          WHEN 'entered' THEN current_share*(current_rate-mid_rate) ELSE -base_share*(base_rate-mid_rate) END AS mix_effect,status FROM rates),
+      ranked AS (SELECT *,rate_effect+mix_effect AS total_effect,ROW_NUMBER() OVER(ORDER BY ABS(rate_effect+mix_effect) DESC,member NULLS FIRST) AS rank FROM eff)"""
+    cols='member,base_numerator,current_numerator,base_denominator,current_denominator,base_rate,current_rate,base_share,current_share,rate_effect,mix_effect,total_effect,status'
+    rows=ctx.query(cte+f' SELECT {cols} FROM ranked WHERE rank<={req.top_k} ORDER BY rank')
+    k=req.top_k
+    recon=ctx.query(cte+f""" SELECT COUNT(*) AS total_members,
+      (SELECT COUNT(*) FROM members)-COUNT(*) AS zero_denominator_members_excluded,
+      COUNT(*) FILTER(WHERE status='retained') AS retained_members,COUNT(*) FILTER(WHERE status='entered') AS entered_members,
+      COUNT(*) FILTER(WHERE status='exited') AS exited_members,
+      COALESCE(SUM(rate_effect),0.0) AS total_rate_effect,COALESCE(SUM(mix_effect),0.0) AS total_mix_effect,
+      COALESCE(SUM(total_effect),0.0) AS all_contributions,
+      COALESCE(SUM(rate_effect) FILTER(WHERE rank<={k}),0.0) AS shown_rate_effect,
+      COALESCE(SUM(mix_effect) FILTER(WHERE rank<={k}),0.0) AS shown_mix_effect,
+      COALESCE(SUM(total_effect) FILTER(WHERE rank<={k}),0.0) AS shown_contributions,
+      COALESCE(SUM(rate_effect) FILTER(WHERE rank>{k}),0.0) AS omitted_rate_effect,
+      COALESCE(SUM(mix_effect) FILTER(WHERE rank>{k}),0.0) AS omitted_mix_effect,
+      COALESCE(SUM(total_effect) FILTER(WHERE rank>{k}),0.0) AS omitted_contributions,
+      COALESCE(SUM(total_effect),0.0)-({comparison['delta']!r}) AS reconciliation_error FROM ranked""")[0]
+    ctx.warnings.extend(['Ratio-dimension split is midpoint accounting allocation, not causal proof.',
+      'Each dimension separately decomposes the same overall ratio change; effects must not be added across dimensions.',
+      'Entered/exited members have rate effect recorded as 0; their contribution is counted in the mix (structure) effect.'])
+    if recon['zero_denominator_members_excluded']:
+        ctx.warnings.append(f"{recon['zero_denominator_members_excluded']} member(s) with zero denominator in both periods were excluded from active members.")
+    return ctx.envelope('decompose_change','ratio_dimension_midpoint',
+      {'mode':'ratio_dimension','dimension':req.dimension,'comparison':comparison,'members':rows,'reconciliation':recon},
+      {'truncated':recon['total_members']>len(rows),'returned':len(rows),'total':recon['total_members']})
 
 def analyze_sensitivity(req: SensitivityRequest):
     ctx=Context(req,[req.anomaly_column,req.group_by,req.entity_column])
