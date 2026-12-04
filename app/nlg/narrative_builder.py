@@ -118,6 +118,13 @@ class NarrativeBuilder:
         model_type = str(reg_data.get("model_type") or "")
         if "ridge" in model_type.lower() or reg_data.get("inference") == "not_provided":
             r2 = reg_data.get("r_squared", 0.0)
+            r2 = 0.0 if r2 is None else r2
+            if reg_data.get("alpha_selection") in {"not_applicable", "constant_target"}:
+                return (
+                    f"【岭回归】自变量标准化后拟合，训练 R²={r2:.4f}。"
+                    "「目标为常数，无需正则化选参」。"
+                    "L2 正则化使系数估计存在偏置，模型不提供系数 p 值或置信区间。"
+                )
             alpha = reg_data.get("alpha")
             # .6g matches formal_conclusion, so tiny alphas (1e-7) never collapse to 0.
             alpha_text = f"{alpha:.6g}" if alpha is not None else "未记录"

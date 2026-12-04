@@ -2,7 +2,6 @@ from typing import Dict, Any, List, Optional
 import numpy as np
 from sklearn.linear_model import Ridge, RidgeCV
 import statsmodels.api as sm
-from statsmodels.stats.outliers_influence import variance_inflation_factor
 from statsmodels.stats.stattools import durbin_watson, jarque_bera
 from app.cluster.session_manager import SessionManager
 from app.engine.evidence import Stopwatch, evidence
@@ -10,8 +9,15 @@ from app.engine.sql_guard import safe_columns, safe_table_ref
 
 _MAX_REGRESSORS = 40
 _MAX_CELLS = 5_000_000
+# 1 - R² at or below this is exact collinearity (VIF infinite), not a large finite VIF.
+_VIF_SINGULAR = 1e-12
+# |origin + center| / scale above this is a large-offset original-scale cancellation risk.
+_OFFSET_RATIO = 1e6
+# Original-scale reconstruction must stay this close to the standardized-model prediction.
+_OFFSET_PRED_REL_TOL = 1e-4
 
 _RIDGE_ALPHAS = np.logspace(-3, 3, 25)
+_CELL_CAP_MESSAGE = "请先聚合再回归：扫描单元格超过 5,000,000。先聚合再回归。"
 
 
 def _json_clean(value: Any) -> Any:
@@ -40,17 +46,26 @@ def _fit_ridge(features: np.ndarray, target: np.ndarray, alpha: Optional[float])
     Columns are shifted by their first value (exact for large offsets), scaled into
     [-1, 1], then standardized. The target is centered and scaled the same way, so no
     intermediate square can overflow. Returns (intercept, raw_coefs, std_betas,
-    constant_mask, r2, chosen_alpha, selection).
+    constant_mask, r2, chosen_alpha, selection, offset_relative_error).
+    offset_relative_error is set only when a non-constant predictor is largely offset;
+    it is None when alpha selection does not apply or no such predictor exists.
+    A constant target does not run cross-validation: omitted alpha is not_applicable.
     """
     n_features = features.shape[1]
     constant = features.min(axis=0) == features.max(axis=0)
-    selection = "ridge_cv" if alpha is None else "fixed"
-    chosen_alpha = float(_RIDGE_ALPHAS[0]) if alpha is None else float(alpha)
 
     if np.all(target == target[0]):
         # Exact solution; never push a huge constant target through the solver.
+        # No RidgeCV was run. Keep an explicit alpha only when the caller passed one.
+        if alpha is None:
+            chosen_alpha, selection = None, "not_applicable"
+        else:
+            chosen_alpha, selection = float(alpha), "fixed"
         return (float(target[0]), np.zeros(n_features), np.zeros(n_features), constant, 1.0,
-                chosen_alpha, selection)
+                chosen_alpha, selection, None)
+
+    selection = "ridge_cv" if alpha is None else "fixed"
+    chosen_alpha = float(_RIDGE_ALPHAS[0]) if alpha is None else float(alpha)
 
     dt = _shifted(target, "the target")
     dt_mean = float(dt.mean())
@@ -88,7 +103,110 @@ def _fit_ridge(features: np.ndarray, target: np.ndarray, alpha: Optional[float])
         r2 = float(model.score(scaled, y_centered))
     if not (np.isfinite(intercept) and np.isfinite(raw).all() and np.isfinite(std_betas).all() and np.isfinite(r2)):
         raise ValueError("Ridge regression result is not numerically representable; rescale or aggregate the data first.")
-    return intercept, raw, std_betas, constant, r2, chosen_alpha, selection
+
+    # Original-scale intercept subtracts B·center. A center that is huge next to the
+    # column scale cancels when users reconstruct predictions as intercept + X @ B.
+    large_offset = False
+    for j in np.flatnonzero(~constant):
+        scale = float(col_scale[j])
+        center = float(col_origin[j] + col_mean[j])
+        if scale > 0 and np.isfinite(center) and abs(center) / scale > _OFFSET_RATIO:
+            large_offset = True
+            break
+    offset_relative_error = None
+    if large_offset:
+        with np.errstate(all="ignore"):
+            standardized_pred = np.asarray(model.predict(scaled), dtype=float) * y_scale + y_mean
+            original_pred = intercept + features @ raw
+            denom = np.maximum(np.abs(standardized_pred), 1.0)
+            relative = np.abs(original_pred - standardized_pred) / denom
+            offset_relative_error = float(np.max(relative)) if relative.size else 0.0
+        if not np.isfinite(offset_relative_error) or offset_relative_error > _OFFSET_PRED_REL_TOL:
+            raise ValueError(
+                "Ridge regression result is not numerically representable; rescale or aggregate the data first."
+            )
+    return intercept, raw, std_betas, constant, r2, chosen_alpha, selection, offset_relative_error
+
+
+def _centered_vif_report(X_raw) -> List[Dict[str, Any]]:
+    """Centered VIF. Translation and positive scaling of a predictor do not change it.
+
+    A constant column is exactly collinear with the intercept (vif infinite). Every other
+    column is shifted by its first value, then centered and scaled to unit variance, and
+    VIF_j = 1 / (1 - R²_j) is solved by least squares on that standardized matrix. The
+    shift removes a 1e12-sized offset before it can meet the intercept column of ones.
+    """
+    names = list(X_raw.columns)
+    if len(names) <= 1:
+        return []
+    values = np.asarray(X_raw.to_numpy(dtype=float), dtype=float)
+    n_rows, n_cols = values.shape
+    standardized = np.zeros((n_rows, n_cols), dtype=float)
+    constant = np.ones(n_cols, dtype=bool)
+    for j, name in enumerate(names):
+        column = values[:, j]
+        if column.size == 0 or not np.isfinite(column).all() or float(np.ptp(column)) == 0.0:
+            continue
+        try:
+            shifted = _shifted(column, name)
+        except ValueError:
+            continue
+        spread = float(np.abs(shifted).max())
+        if not (np.isfinite(spread) and spread > 0.0):
+            continue
+        z = shifted / spread
+        center, scale = float(z.mean()), float(z.std())
+        if not (np.isfinite(scale) and scale > 0.0):
+            continue
+        standardized[:, j] = (z - center) / scale
+        constant[j] = False
+
+    report: List[Dict[str, Any]] = []
+    usable = np.flatnonzero(~constant)
+    for j, name in enumerate(names):
+        if constant[j]:
+            report.append({
+                "variable": name,
+                "vif": None,
+                "multicollinearity_warning": True,
+                "vif_infinite": True,
+            })
+            continue
+        others = usable[usable != j]
+        y = standardized[:, j]
+        one_minus_r2 = 1.0
+        if others.size:
+            design = np.column_stack([np.ones(n_rows), standardized[:, others]])
+            with np.errstate(all="ignore"):
+                coef, *_ = np.linalg.lstsq(design, y, rcond=None)
+                residual = y - design @ coef
+                ss_res = float(np.dot(residual, residual))
+                centered = y - float(y.mean())
+                ss_tot = float(np.dot(centered, centered))
+            one_minus_r2 = ss_res / ss_tot if ss_tot > 0.0 else 0.0
+        if not np.isfinite(one_minus_r2) or one_minus_r2 <= _VIF_SINGULAR:
+            report.append({
+                "variable": name,
+                "vif": None,
+                "multicollinearity_warning": True,
+                "vif_infinite": True,
+            })
+            continue
+        vif_score = 1.0 / one_minus_r2
+        if not np.isfinite(vif_score):
+            report.append({
+                "variable": name,
+                "vif": None,
+                "multicollinearity_warning": True,
+                "vif_infinite": True,
+            })
+        else:
+            report.append({
+                "variable": name,
+                "vif": round(float(vif_score), 3),
+                "multicollinearity_warning": bool(vif_score > 10.0),
+            })
+    return report
 
 
 def run_spss_regression(
@@ -114,11 +232,17 @@ def run_spss_regression(
     cols_sql = safe_columns(all_vars)
     table_ref = safe_table_ref(dataset_name)
     # Count first so an oversized table is rejected before it is materialized in pandas.
+    # LIMIT max_rows+1 closes the gap where rows arrive after COUNT(*): one fetch can
+    # materialize at most (_MAX_CELLS // width + 1) * width <= _MAX_CELLS + width cells.
+    width = len(independent_vars) + 1
+    max_rows = _MAX_CELLS // width
     rows_scanned = int(con.execute(f"SELECT COUNT(*) FROM {table_ref}").fetchone()[0])
-    if rows_scanned * (len(independent_vars) + 1) > _MAX_CELLS:
-        raise ValueError("请先聚合再回归：扫描单元格超过 5,000,000。先聚合再回归。")
-    sql = f"SELECT {cols_sql} FROM {table_ref}"
+    if rows_scanned > max_rows:
+        raise ValueError(_CELL_CAP_MESSAGE)
+    sql = f"SELECT {cols_sql} FROM {table_ref} LIMIT {max_rows + 1}"
     raw = con.execute(sql).df()
+    if len(raw) > max_rows:
+        raise ValueError(_CELL_CAP_MESSAGE)
     df = raw.dropna()
     nulls_dropped = rows_scanned - int(len(df))
 
@@ -133,9 +257,10 @@ def run_spss_regression(
         target = Y.to_numpy(dtype=float)
         if not (np.isfinite(features).all() and np.isfinite(target).all()):
             raise ValueError("Ridge regression requires finite values; found inf/NaN in the selected columns.")
-        intercept, raw_coefficients, scaled_coefficients, constant, r2, chosen_alpha, alpha_selection = (
-            _fit_ridge(features, target, alpha)
-        )
+        (
+            intercept, raw_coefficients, scaled_coefficients, constant, r2,
+            chosen_alpha, alpha_selection, offset_relative_error,
+        ) = _fit_ridge(features, target, alpha)
         # Keep full coefficient precision so predictions can be reconstructed on the raw scale.
         coefficients = [{"variable": "const", "unstandardized_B": intercept, "standardized_beta": None}]
         coefficients.extend(
@@ -153,6 +278,17 @@ def run_spss_regression(
             caveats.append(f"Constant predictors were set to zero on both coefficient scales: {constant_vars}.")
         if np.all(target == target[0]):
             caveats.append("The target is constant; the exact solution (intercept = target, all slopes 0) was returned.")
+        if offset_relative_error is not None:
+            caveats.append(
+                "Original-scale intercept and coefficients risk floating-point cancellation "
+                "because a non-constant predictor has a very large offset relative to its scale. "
+                "Original-scale predictions match the standardized-model predictions "
+                f"within relative error {offset_relative_error:.6g}."
+            )
+        if alpha_selection == "not_applicable":
+            alpha_clause = "alpha selection = not_applicable because the target is constant"
+        else:
+            alpha_clause = f"alpha = {chosen_alpha:.6g} ({alpha_selection})"
 
         return {
             "model_type": "Ridge Regression",
@@ -164,7 +300,7 @@ def run_spss_regression(
             "coefficients": coefficients,
             "formal_conclusion": (
                 f"Ridge regression fitted with standardized predictors: training R² = {r2:.4f}, "
-                f"alpha = {chosen_alpha:.6g} ({alpha_selection}). "
+                f"{alpha_clause}. "
                 "Coefficient p-values and confidence intervals are not provided."
             ),
             "rows_used": rows_used,
@@ -181,7 +317,8 @@ def run_spss_regression(
             ),
         }
 
-    # Constant column sits at index 0, so VIF below is the centered (textbook) VIF.
+    # OLS/Logit stay on the original scale. VIF is computed separately on a shifted,
+    # centered, unit-variance copy so a large additive offset cannot ill-condition it.
     X = sm.add_constant(X_raw, has_constant="add")
 
     if kind == "ols":
@@ -212,32 +349,7 @@ def run_spss_regression(
                 "significant": bool(p_val < 0.05)
             })
 
-        vif_report = []
-        if len(independent_vars) > 1:
-            for idx, col in enumerate(X_raw.columns, start=1):
-                try:
-                    if np.ptp(X.iloc[:, idx].to_numpy()) == 0:
-                        # A constant column is perfectly collinear with the intercept.
-                        vif_score = float("inf")
-                    else:
-                        with np.errstate(all="ignore"):
-                            vif_score = float(variance_inflation_factor(X.values, idx))
-                except np.linalg.LinAlgError:
-                    vif_score = float("inf")
-                if np.isfinite(vif_score):
-                    vif_report.append({
-                        "variable": col,
-                        "vif": round(vif_score, 3),
-                        "multicollinearity_warning": bool(vif_score > 10.0),
-                    })
-                else:
-                    # Perfect collinearity: strict JSON has no Infinity, so report null.
-                    vif_report.append({
-                        "variable": col,
-                        "vif": None,
-                        "multicollinearity_warning": True,
-                        "vif_infinite": True,
-                    })
+        vif_report = _centered_vif_report(X_raw) if len(independent_vars) > 1 else []
 
         residuals = model.resid
         dw_stat = float(durbin_watson(residuals))

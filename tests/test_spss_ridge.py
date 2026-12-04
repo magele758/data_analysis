@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 
 import numpy as np
 import pandas as pd
@@ -117,6 +118,7 @@ def test_ridge_matches_reference_and_reconstructs_predictions(ridge_sample, alph
     assert report["evidence"]["method"] == "ridge"
     assert report["evidence"]["rows_scanned"] == len(frame) + 1
     assert any("Constant predictors" in caveat and "fixed" in caveat for caveat in report["evidence"]["caveats"])
+    assert not any("floating-point cancellation" in caveat for caveat in report["evidence"]["caveats"])
 
     assert report["inference"] == "not_provided"
     assert all(set(row) == {"variable", "unstandardized_B", "standardized_beta"} for row in report["coefficients"])
@@ -138,6 +140,18 @@ def test_ridge_handles_constant_target_and_predictor(regression_session, alpha):
     assert report["r_squared"] == 1
     assert report["coefficients"][0]["unstandardized_B"] == pytest.approx(0.1)
     assert report["coefficients"][1] == {"variable": "x", "unstandardized_B": 0.0, "standardized_beta": 0.0}
+    narrative = NarrativeBuilder.generate_regression_narrative(report)
+    assert "显著" not in narrative
+    if alpha is None:
+        assert report["alpha"] is None
+        assert report["alpha_selection"] == "not_applicable"
+        assert "ridge_cv" not in report["formal_conclusion"]
+        assert "「目标为常数，无需正则化选参」" in narrative
+    else:
+        assert report["alpha"] == alpha
+        assert report["alpha_selection"] == "fixed"
+        assert "手动指定" in narrative
+        assert "无需正则化选参" not in narrative
 
 
 @pytest.mark.parametrize("alpha", [0, -0.5, np.inf, -np.inf, np.nan])
@@ -268,16 +282,23 @@ def test_ols_vif_is_centered_and_ignores_constant_offsets(regression_session):
     x1 = rng.normal(size=400)
     x2 = -0.1533 * x1 + np.sqrt(1 - 0.1533**2) * rng.normal(size=400)
     y = 1 + x1 + x2 + rng.normal(size=400)
-    base = _make_table(regression_session, "vif_off", y=y, x1=x1 + 100, x2=x2 + 100)
-    report = run_spss_regression(**base, dependent_var="y", independent_vars=["x1", "x2"], model_type="ols")
-    vifs = [row["vif"] for row in report["multicollinearity_vif"]]
-    assert all(1.0 <= v < 1.3 for v in vifs), vifs
-    assert not any(row["multicollinearity_warning"] for row in report["multicollinearity_vif"])
-    assert "suggested_next" not in report
+    indep = ["x1", "x2"]
+    for offset in (100.0, 1e12):
+        name = "vif_off_100" if offset == 100.0 else "vif_off_1e12"
+        base = _make_table(regression_session, name, y=y, x1=x1 + offset, x2=x2 + offset)
+        report = run_spss_regression(**base, dependent_var="y", independent_vars=indep, model_type="ols")
+        vif_report = report["multicollinearity_vif"]
+        assert len(vif_report) == len(indep)
+        vifs = [row["vif"] for row in vif_report]
+        assert all(v is not None and 1.0 <= v < 1.3 for v in vifs), (offset, vifs)
+        assert not any(row["multicollinearity_warning"] for row in vif_report)
+        assert "suggested_next" not in report
 
     base = _make_table(regression_session, "vif_col", y=y, x1=x1 + 100, x2=x1 + 100 + rng.normal(scale=0.01, size=400))
-    report = run_spss_regression(**base, dependent_var="y", independent_vars=["x1", "x2"], model_type="ols")
-    assert all(row["vif"] > 10 for row in report["multicollinearity_vif"])
+    report = run_spss_regression(**base, dependent_var="y", independent_vars=indep, model_type="ols")
+    vif_report = report["multicollinearity_vif"]
+    assert len(vif_report) == len(indep)
+    assert all(row["vif"] is not None and row["vif"] > 10 for row in vif_report)
     assert report["suggested_next"]["model_type"] == "ridge"
 
 
@@ -325,6 +346,31 @@ def test_large_offset_features_reconstruct_predictions(regression_session):
     np.testing.assert_allclose(slopes, [4, -2], rtol=1e-3)
     assert report["r_squared"] > 0.9999
 
+    def shift_standardize(columns):
+        scaled_cols = []
+        for col in columns:
+            shifted = col - col[0]
+            z = shifted / np.abs(shifted).max()
+            scaled_cols.append((z - z.mean()) / z.std())
+        return np.column_stack(scaled_cols)
+
+    scaled = shift_standardize([x1, x2])
+    shifted_y = y - y[0]
+    y_scale = np.abs(shifted_y).max()
+    y_mean = y[0] + shifted_y.mean()
+    reference = Ridge(alpha=1e-6).fit(scaled, (shifted_y - shifted_y.mean()) / y_scale)
+    standardized_pred = reference.predict(scaled) * y_scale + y_mean
+    relative = np.abs(pred - standardized_pred) / np.maximum(np.abs(standardized_pred), 1.0)
+    assert float(np.max(relative)) < 1e-4
+
+    caveat = next(
+        item for item in report["evidence"]["caveats"]
+        if "floating-point cancellation" in item and "large offset" in item
+    )
+    reported = float(re.search(r"relative error ([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?\d+)?)", caveat).group(1))
+    assert reported < 1e-4
+    assert "Original-scale intercept and coefficients" in caveat
+
 
 def test_perfect_collinearity_is_strict_json_on_rest_and_mcp(regression_session, http_client):
     from fastmcp import Client
@@ -343,8 +389,16 @@ def test_perfect_collinearity_is_strict_json_on_rest_and_mcp(regression_session,
     assert response.status_code == 200, response.text
     rest = json.loads(response.text, parse_constant=no_constant)["statistics"]
     json.dumps(rest, allow_nan=False)
-    flagged = [row for row in rest["multicollinearity_vif"] if row["multicollinearity_warning"]]
-    assert flagged and all(row["vif"] is None or row["vif"] > 10 for row in flagged)
+    vif_report = rest["multicollinearity_vif"]
+    assert len(vif_report) == len(payload["independent_vars"])
+    by_name = {row["variable"]: row for row in vif_report}
+    for name in ("a", "b"):
+        row = by_name[name]
+        assert row["vif"] is None
+        assert row["vif_infinite"] is True
+        assert row["multicollinearity_warning"] is True
+    assert by_name["c"]["vif"] is not None
+    assert by_name["c"].get("vif_infinite") is not True
     assert rest["suggested_next"]["tool"] == "spss_regression_analysis"
     assert rest["suggested_next"]["endpoint"] == PATH
 
@@ -369,8 +423,13 @@ def test_perfect_collinearity_reports_null_vif_with_flags(regression_session):
     base = _make_table(regression_session, "const_col", y=x**2, a=x, b=np.full(30, 5.0))
     report = run_spss_regression(**base, dependent_var="y", independent_vars=["a", "b"], model_type="ols")
     json.dumps(report, allow_nan=False)
-    infinite = [row for row in report["multicollinearity_vif"] if row.get("vif_infinite")]
-    assert infinite and all(row["vif"] is None and row["multicollinearity_warning"] for row in infinite)
+    vif_report = report["multicollinearity_vif"]
+    assert len(vif_report) == 2
+    by_name = {row["variable"]: row for row in vif_report}
+    assert by_name["b"]["vif"] is None
+    assert by_name["b"]["vif_infinite"] is True
+    assert by_name["b"]["multicollinearity_warning"] is True
+    assert by_name["a"]["vif"] is not None
     assert "suggested_next" in report
 
 
@@ -396,3 +455,47 @@ def test_cell_cap_is_checked_by_count_before_materializing(ridge_sample, monkeyp
     with pytest.raises(ValueError, match="扫描单元格超过"):
         run_spss_regression(**params)
     assert len(seen) == 1 and seen[0].startswith("SELECT COUNT(*)")
+
+
+def test_cell_cap_limit_blocks_rows_added_after_count(regression_session, monkeypatch):
+    from app.operators.spss import regression
+
+    width = 3
+    monkeypatch.setattr(regression, "_MAX_CELLS", 30)
+    max_rows = regression._MAX_CELLS // width
+    n = max_rows + 25
+    values = np.arange(n, dtype=float)
+    base = _make_table(regression_session, "grew_after_count", y=values, x1=values + 1.0, x2=values * 0.5)
+    session = SessionManager().get_session(base["session_id"])
+    real = session.get_duckdb_conn()
+    fetched = []
+    queries = []
+
+    class Connection:
+        def execute(self, sql, *args):
+            queries.append(sql)
+            if "COUNT(*)" in sql:
+                class CountResult:
+                    def fetchone(self):
+                        return (2,)
+
+                return CountResult()
+            result = real.execute(sql, *args)
+
+            class FrameResult:
+                def df(self):
+                    frame = result.df()
+                    fetched.append(frame)
+                    return frame
+
+            return FrameResult()
+
+    monkeypatch.setattr(session, "get_duckdb_conn", lambda: Connection())
+    with pytest.raises(ValueError, match="扫描单元格超过"):
+        run_spss_regression(**base, dependent_var="y", independent_vars=["x1", "x2"], model_type="ols")
+    assert len(queries) == 2
+    assert queries[0].startswith("SELECT COUNT(*)")
+    assert f"LIMIT {max_rows + 1}" in queries[1]
+    assert len(fetched) == 1
+    assert len(fetched[0]) == max_rows + 1
+    assert len(fetched[0]) < n
