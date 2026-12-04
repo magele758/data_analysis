@@ -67,7 +67,8 @@ def test_ridge_stabilizes_coefficients_when_ols_warns_about_collinearity(regress
         ridge = run_spss_regression(**params, model_type="ridge", alpha=1.0)
         assert any(item["multicollinearity_warning"] for item in ols["multicollinearity_vif"])
         assert ols["suggested_next"] == {
-            "tool": "spss_regression",
+            "tool": "spss_regression_analysis",
+            "endpoint": "/api/v1/tools/spss_regression",
             "model_type": "ridge",
             "dependent_var": "y",
             "independent_vars": ["x1", "x2"],
@@ -96,7 +97,7 @@ def test_ridge_matches_reference_and_reconstructs_predictions(ridge_sample, alph
     assert without_timing(report) == without_timing(repeated)
     assert report["model_type"] == "Ridge Regression"
     assert report["alpha_selection"] == selection
-    assert report["alpha"] == round(float(reference.alpha_ if alpha is None else alpha), 6)
+    assert report["alpha"] == float(reference.alpha_ if alpha is None else alpha)
     assert report["r_squared"] == round(reference.score(scaled, target), 4)
     assert report["sample_size"] == report["rows_used"] == len(frame)
     assert report["nulls_dropped"] == 1
@@ -227,3 +228,171 @@ def test_rest_and_mcp_regression_contracts(ridge_sample, monkeypatch):
                 await client.call_tool(tool_name, params | {"alpha": 0})
 
     asyncio.run(check_mcp())
+
+
+# ---------------- audit fix round 1 ----------------
+
+PATH = "/api/v1/tools/spss_regression"
+
+
+def _make_table(session, name, **columns):
+    session.get_duckdb_conn().register(name, pd.DataFrame(columns))
+    return {"session_id": session.session_id, "dataset_name": name}
+
+
+@pytest.fixture
+def http_client(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.config import settings
+    from app.main import app
+
+    monkeypatch.setattr(settings, "API_KEYS", "test-key-12345")
+    with TestClient(app, headers={"X-API-Key": "test-key-12345"}, raise_server_exceptions=False) as client:
+        yield client
+
+
+@pytest.mark.parametrize("literal", ["1e999", "NaN", "Infinity", "-Infinity"])
+def test_rest_non_finite_alpha_is_422_not_500(http_client, literal):
+    body = (
+        '{"session_id":"s","dataset_name":"d","dependent_var":"y","independent_vars":["x"],'
+        '"model_type":"ridge","alpha":%s}' % literal
+    )
+    response = http_client.post(PATH, content=body, headers={"Content-Type": "application/json"})
+    assert response.status_code == 422, response.text
+    detail = json.loads(response.text)["detail"]
+    assert detail[0]["loc"] == ["body", "alpha"]
+
+
+def test_ols_vif_is_centered_and_ignores_constant_offsets(regression_session):
+    rng = np.random.default_rng(3)
+    x1 = rng.normal(size=400)
+    x2 = -0.1533 * x1 + np.sqrt(1 - 0.1533**2) * rng.normal(size=400)
+    y = 1 + x1 + x2 + rng.normal(size=400)
+    base = _make_table(regression_session, "vif_off", y=y, x1=x1 + 100, x2=x2 + 100)
+    report = run_spss_regression(**base, dependent_var="y", independent_vars=["x1", "x2"], model_type="ols")
+    vifs = [row["vif"] for row in report["multicollinearity_vif"]]
+    assert all(1.0 <= v < 1.3 for v in vifs), vifs
+    assert not any(row["multicollinearity_warning"] for row in report["multicollinearity_vif"])
+    assert "suggested_next" not in report
+
+    base = _make_table(regression_session, "vif_col", y=y, x1=x1 + 100, x2=x1 + 100 + rng.normal(scale=0.01, size=400))
+    report = run_spss_regression(**base, dependent_var="y", independent_vars=["x1", "x2"], model_type="ols")
+    assert all(row["vif"] > 10 for row in report["multicollinearity_vif"])
+    assert report["suggested_next"]["model_type"] == "ridge"
+
+
+def test_small_alpha_keeps_full_precision_everywhere(ridge_sample):
+    params, _ = ridge_sample
+    report = run_spss_regression(**params, alpha=1e-7)
+    assert report["alpha"] == 1e-7
+    assert "alpha = 1e-07" in report["formal_conclusion"]
+    assert "alpha=1e-07" in NarrativeBuilder.generate_regression_narrative(report)
+
+
+def test_huge_constants_never_produce_nan(regression_session):
+    n = 20
+    i = np.arange(n, dtype=float)
+    for name, columns, deps in [
+        ("huge_x", {"y": i * 2 + 1, "x": np.full(n, 1e308), "z": i}, ["x", "z"]),
+        ("huge_y", {"y": np.full(n, 1e308), "x": i, "z": np.full(n, 3.0)}, ["x", "z"]),
+    ]:
+        base = _make_table(regression_session, name, **columns)
+        for alpha in (None, 0.5):
+            report = run_spss_regression(**base, dependent_var="y", independent_vars=deps, model_type="ridge", alpha=alpha)
+            json.dumps(report, allow_nan=False)
+            values = [report["r_squared"]] + [
+                v for row in report["coefficients"] for k, v in row.items() if k != "variable" and v is not None
+            ]
+            assert np.isfinite(values).all()
+    assert report["coefficients"][0]["unstandardized_B"] == 1e308
+    assert report["r_squared"] == 1
+    assert all(row["unstandardized_B"] == 0 for row in report["coefficients"][1:])
+    assert report["alpha"] == 0.5
+
+
+def test_large_offset_features_reconstruct_predictions(regression_session):
+    i = np.arange(200, dtype=float)
+    rng = np.random.default_rng(5)
+    x1 = 1e12 + 0.25 * i
+    x2 = 1e12 + 0.5 * ((i * 7) % 13) + rng.normal(scale=0.01, size=200)
+    y = 3 + 4 * (x1 - 1e12) - 2 * (x2 - 1e12)
+    base = _make_table(regression_session, "offset", y=y, x1=x1, x2=x2)
+    report = run_spss_regression(**base, dependent_var="y", independent_vars=["x1", "x2"], model_type="ridge", alpha=1e-6)
+    coefs = report["coefficients"]
+    slopes = np.array([row["unstandardized_B"] for row in coefs[1:]])
+    pred = coefs[0]["unstandardized_B"] + np.column_stack([x1, x2]) @ slopes
+    assert np.abs(pred - y).max() < 1e-2
+    np.testing.assert_allclose(slopes, [4, -2], rtol=1e-3)
+    assert report["r_squared"] > 0.9999
+
+
+def test_perfect_collinearity_is_strict_json_on_rest_and_mcp(regression_session, http_client):
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+    from app.mcp_server import mcp
+
+    x = np.arange(50, dtype=float)
+    rng = np.random.default_rng(1)
+    base = _make_table(regression_session, "perfect", y=3 * x + rng.normal(size=50), a=x, b=2 * x, c=rng.normal(size=50))
+    payload = base | {"dependent_var": "y", "independent_vars": ["a", "b", "c"], "model_type": "ols"}
+
+    def no_constant(token):
+        raise AssertionError(f"non-standard JSON constant {token}")
+
+    response = http_client.post(PATH, json=payload)
+    assert response.status_code == 200, response.text
+    rest = json.loads(response.text, parse_constant=no_constant)["statistics"]
+    json.dumps(rest, allow_nan=False)
+    flagged = [row for row in rest["multicollinearity_vif"] if row["multicollinearity_warning"]]
+    assert flagged and all(row["vif"] is None or row["vif"] > 10 for row in flagged)
+    assert rest["suggested_next"]["tool"] == "spss_regression_analysis"
+    assert rest["suggested_next"]["endpoint"] == PATH
+
+    async def check_mcp():
+        async with Client(mcp) as client:
+            names = {tool.name for tool in await client.list_tools()}
+            assert rest["suggested_next"]["tool"] in names
+            response = await client.call_tool("spss_regression_analysis", payload)
+            body = json.loads(response.content[0].text, parse_constant=no_constant)
+            assert without_timing(body["model_report"]) == without_timing(rest)
+            for model_type in ("ols", "logistic", "ridge"):
+                with pytest.raises(ToolError, match="greater than 0"):
+                    await client.call_tool("spss_regression_analysis", payload | {"model_type": model_type, "alpha": 0})
+
+    asyncio.run(check_mcp())
+    for model_type in ("ols", "logistic", "ridge"):
+        assert http_client.post(PATH, json=payload | {"model_type": model_type, "alpha": 0}).status_code == 422
+
+
+def test_perfect_collinearity_reports_null_vif_with_flags(regression_session):
+    x = np.arange(30, dtype=float)
+    base = _make_table(regression_session, "const_col", y=x**2, a=x, b=np.full(30, 5.0))
+    report = run_spss_regression(**base, dependent_var="y", independent_vars=["a", "b"], model_type="ols")
+    json.dumps(report, allow_nan=False)
+    infinite = [row for row in report["multicollinearity_vif"] if row.get("vif_infinite")]
+    assert infinite and all(row["vif"] is None and row["multicollinearity_warning"] for row in infinite)
+    assert "suggested_next" in report
+
+
+def test_cell_cap_is_checked_by_count_before_materializing(ridge_sample, monkeypatch):
+    from app.operators.spss import regression
+
+    params, _ = ridge_sample
+    monkeypatch.setattr(regression, "_MAX_CELLS", 400)
+    seen = []
+
+    class Spy:
+        def __init__(self, con):
+            self.con = con
+
+        def execute(self, sql, *args):
+            seen.append(sql)
+            if "COUNT(*)" not in sql:
+                raise AssertionError(f"table was materialized before the cap check: {sql}")
+            return self.con.execute(sql, *args)
+
+    session = SessionManager().get_session(params["session_id"])
+    monkeypatch.setattr(session, "get_duckdb_conn", lambda real=session.get_duckdb_conn(): Spy(real))
+    with pytest.raises(ValueError, match="扫描单元格超过"):
+        run_spss_regression(**params)
+    assert len(seen) == 1 and seen[0].startswith("SELECT COUNT(*)")

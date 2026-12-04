@@ -76,7 +76,7 @@ class RegressionRequest(BaseModel):
     model_type: str = Field("ols", description="'ols', 'logistic', or 'ridge'")
     alpha: Optional[float] = Field(
         None, gt=0, allow_inf_nan=False,
-        description="Positive L2 regularization strength for model_type='ridge'; omit to select via RidgeCV.",
+        description="Finite alpha > 0, validated for every model_type (non-finite or <= 0 returns 422). Used as the L2 strength for model_type='ridge'; omit to select via RidgeCV. Ignored by ols/logistic.",
     )
 
 class OutliersRequest(BaseModel):

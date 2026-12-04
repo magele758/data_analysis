@@ -119,7 +119,8 @@ class NarrativeBuilder:
         if "ridge" in model_type.lower() or reg_data.get("inference") == "not_provided":
             r2 = reg_data.get("r_squared", 0.0)
             alpha = reg_data.get("alpha")
-            alpha_text = f"{alpha:g}" if alpha is not None else "未记录"
+            # .6g matches formal_conclusion, so tiny alphas (1e-7) never collapse to 0.
+            alpha_text = f"{alpha:.6g}" if alpha is not None else "未记录"
             selection = {"fixed": "手动指定", "ridge_cv": "RidgeCV 自动选择"}.get(
                 reg_data.get("alpha_selection"), "选取方式未记录"
             )
@@ -134,8 +135,10 @@ class NarrativeBuilder:
             "pseudo_r_squared" in reg_data and "r_squared" not in reg_data
         )
         if is_logistic:
-            pseudo = reg_data.get("pseudo_r_squared", 0.0)
-            llr_p = reg_data.get("llr_p_value", 1.0)
+            pseudo = reg_data.get("pseudo_r_squared")
+            pseudo = 0.0 if pseudo is None else pseudo
+            llr_p = reg_data.get("llr_p_value")
+            llr_p = 1.0 if llr_p is None else llr_p
             parts = [
                 f"【二元 Logistic 回归】Pseudo R²={pseudo:.4f}，似然比检验 p={llr_p:.4e} "
                 f"(模型{'显著有效' if llr_p < 0.05 else '不显著'})。"
@@ -144,8 +147,10 @@ class NarrativeBuilder:
                 parts.append(f"其中显著自变量包含：{', '.join(sig_vars)}。")
             return " ".join(parts)
 
-        r2 = reg_data.get("r_squared", 0.0)
-        f_p = reg_data.get("f_p_value", 1.0)
+        r2 = reg_data.get("r_squared")
+        r2 = 0.0 if r2 is None else r2
+        f_p = reg_data.get("f_p_value")
+        f_p = 1.0 if f_p is None else f_p
         vifs = reg_data.get("multicollinearity_vif", [])
         vif_warns = [v["variable"] for v in vifs if v.get("multicollinearity_warning")]
 
@@ -155,7 +160,7 @@ class NarrativeBuilder:
         if sig_vars:
             parts.append(f"其中对因变量产生显著影响的核心自变量包含：{', '.join(sig_vars)}。")
         if vif_warns:
-            parts.append(f"⚠️ 计量预警：变量 {', '.join(vif_warns)} 的 VIF 因子超过 10，存在严重多重共线性，建议进行变量剔除或岭回归。")
+            parts.append(f"⚠️ 计量预警：变量 {', '.join(vif_warns)} 的 VIF 因子超过 10（或完全共线、VIF 无穷大），存在严重多重共线性，建议进行变量剔除或岭回归。")
         return " ".join(parts)
 
     @classmethod

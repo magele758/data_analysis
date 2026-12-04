@@ -20,7 +20,17 @@ class AnalysisResponse(BaseModel):
     session_id: Optional[str] = None
     summary_text: str = Field(..., description="HTTP narrative from NarrativeBuilder. MCP tools expose the same text as summary.")
     insights: List[InsightItem] = Field(default_factory=list)
-    statistics: Optional[Dict[str, Any]] = None
+    statistics: Optional[Dict[str, Any]] = Field(
+        None,
+        description=(
+            "Operator-specific report. spss_regression: Ridge adds `alpha` (full precision float), "
+            "`alpha_selection` ('fixed'|'ridge_cv') and `inference`='not_provided' (no p-values/CIs). "
+            "OLS adds `multicollinearity_vif` (centered VIF; perfect collinearity gives vif=null, "
+            "multicollinearity_warning=true, vif_infinite=true) and, when any VIF > 10, `suggested_next` "
+            "{tool:'spss_regression_analysis', endpoint:'/api/v1/tools/spss_regression', model_type:'ridge', "
+            "dependent_var, independent_vars, reason}. Regression reports are strict JSON: non-finite numbers are null."
+        ),
+    )
     data_preview: Optional[List[Dict[str, Any]]] = None
     chart_spec: Optional[Dict[str, Any]] = Field(None, description="Vega-Lite v5 ($schema) or ECharts option. Driver waterfall, forecast, funnel, retention heatmap, and user-flow sankey attach one.")
     metadata: Dict[str, Any] = Field(default_factory=dict)

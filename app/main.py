@@ -4,11 +4,13 @@ from app.ontology.interface_type import InterfaceType
 from app.ontology.link_type import LinkType
 from app.ontology.action_type import ActionType, FunctionType
 import logging
+import math
 import os
 import time
 import uuid
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Depends, Request, Query, UploadFile, File, Form
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -164,6 +166,25 @@ async def request_context_middleware(request: Request, call_next):
     )
     response.headers["X-Request-ID"] = request_id
     return response
+
+
+def _json_safe(value):
+    """Recursively replace non-finite floats so error payloads stay JSON-compliant."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_handler(request: Request, exc: RequestValidationError):
+    """Standard 422 whose errors never carry inf/nan floats (e.g. `1e999`, `NaN`)."""
+    return JSONResponse(status_code=422, content={"detail": _json_safe(exc.errors())})
 
 
 @app.exception_handler(Exception)

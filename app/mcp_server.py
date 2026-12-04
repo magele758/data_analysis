@@ -200,9 +200,11 @@ def variance_decomposition(
 @mcp.tool(
     name="spss_regression_analysis",
     description=(
-        "Run ols, logistic, or ridge regression. OLS reports F-test, VIF, and residual diagnostics. "
-        "Ridge standardizes predictors and uses a positive alpha or selects one via RidgeCV when omitted. "
-        "Ridge reports training R² and coefficients without coefficient p-values or confidence intervals."
+        "Run ols, logistic, or ridge regression. OLS reports F-test, centered VIF (non-finite VIF is null with vif_infinite=true), "
+        "and residual diagnostics; VIF > 10 adds suggested_next naming this tool and the REST endpoint with model_type='ridge'. "
+        "alpha must be finite and > 0 for every model_type when given (error otherwise); Ridge uses it as the L2 strength or selects one via RidgeCV when omitted. "
+        "Ridge reports training R², the full-precision alpha and coefficients without coefficient p-values or confidence intervals "
+        "(inference='not_provided'). Rejects > 40 predictors or > 5,000,000 cells before loading data."
     ),
 )
 def spss_regression_analysis(
@@ -219,7 +221,7 @@ def spss_regression_analysis(
         "status": "success",
         "summary": summary,
         "model_report": res
-    }, ensure_ascii=False)
+    }, ensure_ascii=False, allow_nan=False)
 
 @mcp.tool(name="detect_automated_insights", description="Detect anomaly outliers, temporal change points, and Gini dominance patterns. outlier_method is z_score, iqr, or isolation_forest. group_col is passed only to the trend action. top_k limits outliers and dominance.")
 def detect_automated_insights(
