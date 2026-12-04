@@ -258,6 +258,9 @@ def _evict_session_aux_stores(
     except Exception:
         pass
     for lock, mapping in exact_cleanups:
+        # Popped objects are released only after BOTH locks are dropped, so
+        # destructors / weakref callbacks never run under aux_lock or mgr._lock.
+        removed = None
         try:
             with lock:
                 if mgr is not None:
@@ -265,29 +268,33 @@ def _evict_session_aux_stores(
                     # successor registered concurrently can never lose its aux state.
                     with mgr._lock:
                         if session_id not in mgr._sessions:
-                            mapping.pop(session_id, None)
+                            removed = mapping.pop(session_id, None)
                 elif active_session_ids is None or session_id not in set(active_session_ids):
-                    mapping.pop(session_id, None)
+                    removed = mapping.pop(session_id, None)
         except Exception:
             pass
+        removed = None
 
     stripped = session_id.strip()
     if not stripped or stripped == "_global":
         return
+    removed = None
     try:
         from app.ontology.ontology_engine import OntologyEngine
         with OntologyEngine._lock:
             if mgr is not None:
                 with mgr._lock:
-                    if not any(isinstance(other, str) and other.strip() == stripped for other in mgr._sessions):
-                        OntologyEngine._session_instances.pop(stripped, None)
+                    # O(1): _stripped_counts mirrors _sessions keyed by strip().
+                    if mgr._stripped_counts.get(stripped, 0) <= 0:
+                        removed = OntologyEngine._session_instances.pop(stripped, None)
             elif not any(
                 isinstance(other, str) and other.strip() == stripped
                 for other in (active_session_ids or ())
             ):
-                OntologyEngine._session_instances.pop(stripped, None)
+                removed = OntologyEngine._session_instances.pop(stripped, None)
     except Exception:
         pass
+    removed = None
 
 
 class SessionManager:
@@ -302,12 +309,29 @@ class SessionManager:
             if cls._instance is None:
                 cls._instance = super(SessionManager, cls).__new__(cls)
                 cls._instance._sessions: Dict[str, SessionContext] = {}
+                cls._instance._stripped_counts: Dict[str, int] = {}
                 start_thread = True
             inst = cls._instance
         if start_thread:
             # Thread.start() takes interpreter-level locks: never under cls._lock.
             inst._start_cleanup_thread()
         return inst
+
+    def _track_add(self, sid: str) -> None:
+        """Count a live session under its stripped id. Caller must hold ``self._lock``."""
+        s = sid.strip()
+        if s:
+            self._stripped_counts[s] = self._stripped_counts.get(s, 0) + 1
+
+    def _track_remove(self, sid: str) -> None:
+        """Undo ``_track_add``. Caller must hold ``self._lock``."""
+        s = sid.strip()
+        if s:
+            c = self._stripped_counts.get(s, 0) - 1
+            if c <= 0:
+                self._stripped_counts.pop(s, None)
+            else:
+                self._stripped_counts[s] = c
 
     def get_or_create_session(self, session_id: Optional[str] = None) -> SessionContext:
         sid = session_id or str(uuid.uuid4())
@@ -323,6 +347,7 @@ class SessionManager:
             winner = self._sessions.get(sid)
             if winner is None:
                 self._sessions[sid] = new_sess
+                self._track_add(sid)
                 return new_sess
             winner.touch()
         new_sess.close()
@@ -341,6 +366,8 @@ class SessionManager:
         _validate_session_id(session_id)
         with self._lock:
             sess = self._sessions.pop(session_id, None)
+            if sess is not None:
+                self._track_remove(session_id)
         if sess is None:
             return False
         # SessionManager._lock is a pure leaf lock: released before close() and
@@ -370,6 +397,8 @@ class SessionManager:
                 if sess.is_expired(settings.SESSION_TTL_SECONDS)
             ]
             expired_sessions = [(sid, self._sessions.pop(sid)) for sid in expired_ids]
+            for sid in expired_ids:
+                self._track_remove(sid)
         for sid, sess in expired_sessions:
             try:
                 sess.close()

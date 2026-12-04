@@ -824,6 +824,98 @@ def test_aux_pop_runs_inside_manager_lock_critical_section(monkeypatch, path, si
     finally:
         monkeypatch.undo()
         manager.drop_session(sid)
+        # Entries written before the spy swap live in the ORIGINAL singleton maps.
+        for owner, attr in targets:
+            getattr(owner, attr).pop(sid, None)
+            getattr(owner, attr).pop(sid.strip(), None)
+        for owner, attr in targets:
+            original = getattr(owner, attr)
+            assert sid not in original and sid.strip() not in original, (owner, attr)
+
+
+@pytest.mark.parametrize("path", ["drop", "ttl"])
+def test_aux_objects_are_finalized_outside_both_locks(path):
+    import gc
+    import weakref
+
+    from app.catalog.lineage_tracker import _lineage_session_instances
+    from app.catalog.semantic_store import SemanticMetricStore
+    from app.ontology.ontology_engine import OntologyEngine
+    from app.transform.pipeline_dag import PipelineDAG
+
+    sid = " fin-sales "
+    manager = SessionManager()
+    stores = [
+        (MetaRegistry._lock, MetaRegistry._session_instances, sid),
+        (AnalysisTrailLedger._lock, AnalysisTrailLedger._session_instances, sid),
+        (ContextStudio._lock, ContextStudio._session_instances, sid),
+        (SemanticMetricStore._lock, SemanticMetricStore._session_instances, sid),
+        (PipelineDAG._lock, PipelineDAG._session_instances, sid),
+        (OntologyEngine._lock, OntologyEngine._session_instances, sid.strip()),
+    ]
+    from app.catalog.lineage_tracker import LineageTracker
+    stores.append((LineageTracker._lock, _lineage_session_instances, sid))
+
+    class _Probe:
+        pass
+
+    observed = []
+
+    def held(lk):
+        # RLock has no locked(); _is_owned() answers "held by this thread".
+        return lk._is_owned() if hasattr(lk, "_is_owned") else lk.locked()
+
+    try:
+        ctx = manager.get_or_create_session(sid)
+        for aux_lock, mapping, key in stores:
+            obj = _Probe()
+            mapping[key] = obj
+            weakref.finalize(
+                obj, lambda lk=aux_lock: observed.append((held(manager._lock), held(lk)))
+            )
+            del obj
+        if path == "drop":
+            assert manager.drop_session(sid) is True
+        else:
+            ctx.last_accessed_at = time.time() - (settings.SESSION_TTL_SECONDS + 30)
+            manager._cleanup_expired_sessions()
+        gc.collect()
+        assert len(observed) == len(stores), observed
+        assert all(mgr_locked is False and aux_locked is False for mgr_locked, aux_locked in observed), observed
+    finally:
+        manager.drop_session(sid)
+        for _, mapping, key in stores:
+            mapping.pop(key, None)
+
+
+def test_stripped_counts_track_padded_siblings_exactly():
+    manager = SessionManager()
+    counts = manager._stripped_counts
+    assert "sales" not in counts
+    try:
+        manager.get_or_create_session("sales")
+        manager.get_or_create_session("sales")  # re-get must not double count
+        assert counts["sales"] == 1
+        manager.get_or_create_session(" sales ")
+        assert counts["sales"] == 2
+        assert manager.drop_session("sales") is True
+        assert counts["sales"] == 1
+        assert manager.drop_session("sales") is False
+        assert counts["sales"] == 1
+        assert manager.drop_session(" sales ") is True
+        assert "sales" not in counts
+        # TTL path
+        a = manager.get_or_create_session("sales")
+        b = manager.get_or_create_session(" sales ")
+        assert counts["sales"] == 2
+        for ctx in (a, b):
+            ctx.last_accessed_at = time.time() - (settings.SESSION_TTL_SECONDS + 30)
+        manager._cleanup_expired_sessions()
+        assert "sales" not in counts
+    finally:
+        manager.drop_session("sales")
+        manager.drop_session(" sales ")
+    assert "sales" not in counts
 
 
 @pytest.fixture
