@@ -478,11 +478,15 @@ def api_dominance(req: DominanceRequest):
 @app.post("/api/v1/insights/discover")
 def api_discover_insights(req: InsightDiscoverRequest):
     """Orchestrate Analysis Actions into structured insights + an Insight Graph + a data story."""
-    return discover_insights(
-        req.session_id, req.dataset_name, intent=req.intent,
-        target_metric=req.target_metric, category_col=req.category_col,
-        time_col=req.time_col, max_insights=req.max_insights,
-    )
+    try:
+        return discover_insights(
+            req.session_id, req.dataset_name, intent=req.intent,
+            target_metric=req.target_metric, category_col=req.category_col,
+            time_col=req.time_col, max_insights=req.max_insights,
+            outlier_method=req.outlier_method,
+        )
+    except ValueError as exc:
+        raise _client_error(exc) from exc
 
 # ----------------- Built-in runnable examples (industry demos) -----------------
 

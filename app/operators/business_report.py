@@ -4,6 +4,7 @@ No generated SQL identifiers from model guesses: validate schema membership, quo
 identifiers, bind/escape literals, and use the existing read-only SQL operator.
 """
 import json
+import re
 from app.cluster.session_manager import SessionManager
 
 from app.operators.sandbox import run_duckdb_sql
@@ -37,21 +38,133 @@ def _schema(session_id, table):
     return safe, schema
 
 
+# --- discover_report: metric/time candidate ranking and ID-column exclusion ---
+_ID_NAME_RULES = (
+    re.compile(r'^id$', re.I), re.compile(r'.*_id$', re.I), re.compile(r'^id_.*', re.I),
+    re.compile(r'.*_no$', re.I), re.compile(r'.*_code$', re.I), re.compile(r'.*[a-z]Id$'),
+    re.compile(r'.*(编号|序号|主键).*'),
+)
+ID_MIN_NON_NULL_ROWS = 10          # integer uniqueness rule needs at least this many non-null rows
+ID_DISTINCT_RATIO = 0.95           # integer column with distinct/non_null >= this is ID-like
+MAX_PROFILED_COLUMNS = 200         # bound the single profiling query on very wide tables
+_INT_TYPE = re.compile(r'^U?(TINY|SMALL|BIG|HUGE)?INT(EGER)?$')
+_FLOAT_TYPE = re.compile(r'^(DOUBLE|FLOAT|REAL|DECIMAL(\(.*\))?|NUMERIC(\(.*\))?)$')
+_METRIC_ALIASES = ['profit','利润','毛利','sales','销售额','revenue','收入','amount','金额']
+_TIME_ALIASES = ['order_date','date','日期','订单日期','交易日期','timestamp','时间']
+
+
+def _is_id_name(name):
+    return any(rule.match(name) for rule in _ID_NAME_RULES)
+
+
+def _profile_columns(session_id, table, schema):
+    """One DuckDB scan: non-null rows, distinct values and (for text) date-parse rows per column."""
+    cols = schema[:MAX_PROFILED_COLUMNS]
+    parts = ['COUNT(*) AS total_rows']
+    for i, r in enumerate(cols):
+        q = quote(r['column_name'])
+        parts.append(f'COUNT({q}) AS n{i}')
+        parts.append(f'COUNT(DISTINCT {q}) AS d{i}')
+        if r['column_type'].upper().startswith('VARCHAR'):
+            parts.append(f'COUNT(TRY_CAST({q} AS DATE)) AS p{i}')
+    return _query(session_id, f"SELECT {', '.join(parts)} FROM {table}")[0], cols
+
+
+def _rank_candidates(schema, stats, cols):
+    metric, time = [], []
+    total = stats['total_rows'] or 0
+    metric_lower = [a.lower() for a in _METRIC_ALIASES]
+    time_lower = [a.lower() for a in _TIME_ALIASES]
+    for i, r in enumerate(cols):
+        name, ctype = r['column_name'], r['column_type'].upper()
+        nn, dist = stats[f'n{i}'] or 0, stats[f'd{i}'] or 0
+        is_int, is_float = bool(_INT_TYPE.match(ctype)), bool(_FLOAT_TYPE.match(ctype))
+        if is_int or is_float:
+            reasons, score = [], 0.5 if is_float else 0.3
+            reasons.append('浮点/定点数值' if is_float else '整型数值')
+            if name.lower() in metric_lower:
+                score += 0.4; reasons.append('列名匹配常见指标')
+            score += 0.2 * (nn / total if total else 0)
+            if dist <= 1:
+                score *= 0.1; reasons.append('常量列，缺少变化')
+            elif dist <= 2:
+                score *= 0.3; reasons.append('仅两个取值，疑似标志位')
+            by_name = _is_id_name(name)
+            by_card = is_int and nn >= ID_MIN_NON_NULL_ROWS and dist / nn >= ID_DISTINCT_RATIO
+            excluded = by_name or by_card
+            if excluded:
+                score = 0.0
+                reasons.append('疑似ID列（列名规则）' if by_name else f'疑似ID列（整型且不同值占比≥{ID_DISTINCT_RATIO:.0%}）')
+            metric.append({'column': name, 'type': r['column_type'], 'score': round(score, 4), 'reason': '；'.join(reasons),
+                           'excluded_as_id': excluded, 'non_null_rows': nn, 'distinct_count': dist})
+        elif ctype.startswith('DATE') or ctype.startswith('TIMESTAMP') or ctype.startswith('VARCHAR'):
+            if ctype.startswith('VARCHAR'):
+                parsed = stats.get(f'p{i}') or 0
+                ratio = parsed / nn if nn else 0
+                if ratio < 0.9:
+                    continue
+                score, reason = 0.5 * ratio, f'文本列，{ratio:.0%} 可解析为日期'
+            else:
+                score, reason = 0.8, '日期/时间类型'
+            if name.lower() in time_lower:
+                score += 0.2; reason += '；列名匹配常见时间字段'
+            time.append({'column': name, 'type': r['column_type'], 'score': round(score, 4), 'reason': reason})
+    metric.sort(key=lambda x: -x['score'])
+    time.sort(key=lambda x: -x['score'])
+    return metric, time
+
+
+def _endorsement(session_id, dataset_name):
+    out = {'registered': False, 'status': 'unregistered', 'note': '', 'endorsed_by': None}
+    try:
+        from app.catalog.meta_registry import get_meta_registry
+        asset = get_meta_registry(session_id).get_table(dataset_name)
+        if asset is not None:
+            out.update(registered=True, status=asset.endorsement_status, note=asset.endorsement_note, endorsed_by=asset.endorsed_by)
+    except Exception:
+        pass
+    return out
+
+
+def _context_hints(session_id, dataset_name):
+    hints = {'guides': [], 'metrics': []}
+    try:
+        from app.catalog.context_studio import get_context_studio
+        hints['guides'] = [{'name': g.name, 'title': g.title, 'scope': g.scope, 'endorsement_status': g.endorsement_status,
+                            'tags': g.tags, 'content': g.content[:300]}
+                           for g in get_context_studio(session_id).list_guides(target_name=dataset_name)]
+    except Exception:
+        pass
+    try:
+        from app.catalog.semantic_store import get_semantic_store
+        hints['metrics'] = [{'name': m.name, 'display_name': m.display_name, 'aggregation_type': m.aggregation_type,
+                             'formula': m.formula, 'numerator_metric': m.numerator_metric, 'denominator_metric': m.denominator_metric,
+                             'endorsement_status': m.endorsement_status}
+                            for m in get_semantic_store(session_id).list_metrics() if m.table_name == dataset_name]
+    except Exception:
+        pass
+    return hints
+
+
 def discover_report(session_id, dataset_name, grain='month'):
     if grain not in ('day','week','month','quarter','year'):
         raise ValueError('未知时间粒度')
     table, schema = _schema(session_id, dataset_name)
     names = [r['column_name'] for r in schema]
     numeric = [r['column_name'] for r in schema if any(t in r['column_type'] for t in ('INT','DOUBLE','FLOAT','DECIMAL','REAL'))]
-    aliases = {'metric':['profit','利润','毛利','sales','销售额','revenue','收入','amount','金额'],
-        'time_column':['order_date','date','日期','订单日期','交易日期','timestamp','时间'],
+    stats, profiled = _profile_columns(session_id, table, schema)
+    metric_candidates, time_candidates = _rank_candidates(schema, stats, profiled)
+    usable = [c for c in metric_candidates if not c['excluded_as_id']]
+    aliases = {'metric':_METRIC_ALIASES, 'time_column':_TIME_ALIASES,
         'product':['product_id','sku','商品编号','商品','产品'], 'quantity':['quantity','qty','数量','销量'],
         'price':['unit_price','list_price','标价','单价'], 'discount':['discount','折扣率','discount_rate'],
         'sales':['sales','revenue','销售额','收入','amount','金额'], 'cost':['cogs','成本','销售成本'],
         'order':['order_id','订单号','订单编号']}
     suggestions={k:next((n for a in values for n in names if n.lower()==a.lower()),None) for k,values in aliases.items()}
-    suggestions['metric']=suggestions['metric'] or (numeric[0] if numeric else None)
-    suggestions['time_column']=suggestions['time_column'] or next((r['column_name'] for r in schema if 'DATE' in r['column_type'] or 'TIMESTAMP' in r['column_type']),None)
+    if suggestions['metric'] and _is_id_name(suggestions['metric']):
+        suggestions['metric'] = None
+    suggestions['metric']=suggestions['metric'] or (usable[0]['column'] if usable else None)
+    suggestions['time_column']=suggestions['time_column'] or (time_candidates[0]['column'] if time_candidates else None)
     periods=None
     if suggestions['time_column']:
         col=quote(suggestions['time_column'])
@@ -59,7 +172,10 @@ def discover_report(session_id, dataset_name, grain='month'):
           SELECT CAST(d-INTERVAL '1 {grain}' AS DATE) AS base_start,CAST(d AS DATE) AS base_end,
           CAST(d AS DATE) AS current_start,CAST(d+INTERVAL '1 {grain}' AS DATE) AS current_end FROM x""")[0]
     return {'columns':schema,'numeric_columns':numeric,'suggestions':suggestions,'periods':periods,
-        'notice':'字段匹配只是候选，请确认业务含义。默认比较最新有记录期间与前一期；最新期间可能不完整。指标按SUM计算，比例/余额/去重人数不能直接相加。'}
+        'metric_candidates':metric_candidates,'time_candidates':time_candidates,
+        'endorsement':_endorsement(session_id,dataset_name),'context_hints':_context_hints(session_id,dataset_name),
+        'notice':'字段匹配只是候选，请确认业务含义；疑似ID/编号列已排除出首选指标。默认比较最新有记录期间与前一期；最新期间可能不完整。generate_business_report 的报告指标按SUM计算，比例/余额/去重人数不能直接相加：'
+                 '这类非可加指标请走 compare_metric 或 decompose_change（比率按维度拆解用 mode=ratio_dimension），并显式提供 time.complete_until 完整性水位。'}
 
 
 def generate_business_report(req: BusinessReportRequest):

@@ -1,4 +1,4 @@
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Literal
 from pydantic import BaseModel, Field
 
 class ConnectDBRequest(BaseModel):
@@ -80,7 +80,7 @@ class OutliersRequest(BaseModel):
     dataset_name: str
     metric: str
     dimension_cols: Optional[List[str]] = None
-    method: str = Field("z_score", description="'z_score', 'iqr', 'isolation_forest'")
+    method: str = Field("z_score", description="'z_score', 'iqr', 'mad' (robust modified z-score; not evaluable when MAD=0), 'isolation_forest'")
     threshold: float = 3.0
     top_k: int = 10
 
@@ -141,6 +141,7 @@ class InsightDiscoverRequest(BaseModel):
     category_col: Optional[str] = None
     time_col: Optional[str] = None
     max_insights: int = 8
+    outlier_method: Literal['z_score', 'iqr', 'mad'] = 'z_score'
 
 class RunExampleRequest(BaseModel):
     session_id: Optional[str] = None

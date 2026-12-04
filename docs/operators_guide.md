@@ -109,7 +109,7 @@ DATA_AGENT_MCP_TRANSPORT=streamable-http .venv/bin/python -m app.mcp_server
 * **支持模型**：OLS 多元线性回归（$R^2$、F检验、系数表、VIF 多重共线性诊断、Durbin-Watson 残差自相关检验）、二元 Logistic 回归。自变量超过 40 列，或扫描单元格超过 500 万时，返回「请先聚合再回归」，不把明细拉进进程。
 
 ### 14. 自动化洞察挖掘算子 (`detect_automated_insights`)
-* **异常点 (Outliers)**：3-Sigma、IQR、孤立森林。REST：`POST /api/v1/insights/outliers`。
+* **异常点 (Outliers)**：3-Sigma、IQR、MAD、孤立森林。REST：`POST /api/v1/insights/outliers`。`method=mad` 用修正 z 分数 `0.6745*|x-median|/MAD`，对重尾数据更稳；MAD=0（常数列或≥50% 取值相同）时返回 `evaluable=false`、`outlier_count=0` 并在 `evidence.caveats` 写明“MAD=0 / not evaluable / 不可评估”，不会当作“无异常”。
 * **趋势与拐点 (Trends)**：线性回归斜率显著性检验 + 滑动窗口斜率突变拐点识别。REST：`POST /api/v1/insights/trends`。
 * **支配度 (Dominance)**：基尼系数（Gini）与帕累托 80/20 集中度。REST：`POST /api/v1/insights/dominance`。
 * MCP 仍是一个 `detect_automated_insights`。三条 REST 用 `AnalysisResponse`：完整结果在 `statistics`，样本行在 `data_preview`（异常点、序列预览、头部贡献者）。
@@ -130,7 +130,11 @@ DATA_AGENT_MCP_TRANSPORT=streamable-http .venv/bin/python -m app.mcp_server
 
 `DATA_AGENT_RAY_ENABLED=true` 时，行数达到 `DATA_AGENT_RAY_MIN_ROWS`（默认 100 万）的 Pearson 相关会把数值列写成临时 Parquet，按第一列的哈希把行切成多片，合并充分统计量。方差分解用同一开关合并分片分组矩，`backend` 写在 caveat 里。装了 `ray` 就用 Ray 任务，没装就在本进程跑同一份分片函数，结果与单次扫描一致。默认关闭。远程 `DATA_AGENT_RAY_ADDRESS` 要求 worker 能读到这台机器的临时文件。沙箱关掉外部访问后，这条连接不能再写出文件，分片就留在会话连接上，`backend=session`。
 
-`discover_insights` 在配置了 `DATA_AGENT_LLM_BASE_URL` 时，把洞察的 id、标题、严重度和证据字段发给兼容 OpenAI 的接口，只接受一组 id 作为新顺序。接口缺失或失败时按 `severity` 排，并在 `ranking_caveat` 里说明。统计量不由模型重算。
+`discover_insights` 在配置了 `DATA_AGENT_LLM_BASE_URL` 时，把洞察的 id、标题、严重度和证据字段发给兼容 OpenAI 的接口，只接受一组 id 作为新顺序。接口缺失或失败时按 `severity` 排，并在 `ranking_caveat` 里说明。统计量不由模型重算。外发的只有 id/type/title/severity 和精简 evidence（operator/method/rows_scanned/rows_used/caveats 前 3 条），不含 `evidence_v2`、`next_actions` 或明细样本行。
+
+`discover_insights` 新增 `outlier_method`（`z_score` 默认、`iqr`、`mad`，非法值 REST 返回 4xx），MAD 不可评估时记入 `caveats`。每条洞察保留 `evidence` 并新增 `evidence_v2`（`schema_version=2.0`，`causal_claim=false`）。顶层新增 `next_actions`：`compare_metric`、`decompose_change`（`mode=dimension`，存在多度量或率语义时另给 `mode=ratio_dimension`）、`analyze_sensitivity`（`method=mad`）的请求模板。模板固定 `time.completeness='strict'`、`time.complete_until=null`；窗口起止日期与 `time.complete_until` 水位列在 `caller_must_fill`，引擎不会代填，调用方补齐后才能通过 `MetricCompareRequest` / `DecompositionRequest` / `SensitivityRequest` 校验。
+
+`discover_report`（`/api/v1/reports/discover`、`discover_business_report`）新增 `metric_candidates`、`time_candidates`、`endorsement`、`context_hints`；疑似 ID 列（列名 `id`/`*_id`/`id_*`/`*_no`/`*_code`/编号/序号/主键，或整型且非空≥10 行、不同值占比≥0.95）不会成为首选指标，连续浮点指标不受基数规则影响。比例、余额、去重人数等非可加指标请走 `compare_metric` / `decompose_change`（比率按维度拆解用 `mode=ratio_dimension`）。
 
 ---
 

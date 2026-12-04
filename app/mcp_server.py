@@ -213,7 +213,7 @@ def spss_regression_analysis(
         "model_report": res
     }, ensure_ascii=False)
 
-@mcp.tool(name="detect_automated_insights", description="Detect anomaly outliers, temporal change points, and Gini dominance patterns. outlier_method is z_score, iqr, or isolation_forest. group_col is passed only to the trend action. top_k limits outliers and dominance.")
+@mcp.tool(name="detect_automated_insights", description="Detect anomaly outliers, temporal change points, and Gini dominance patterns. outlier_method is z_score (default), iqr, mad (robust modified z-score; returns evaluable=false when MAD=0, i.e. not evaluable, never a silent zero), or isolation_forest. group_col is passed only to the trend action. top_k limits outliers and dominance.")
 def detect_automated_insights(
     session_id: str,
     dataset_name: str,
@@ -304,9 +304,9 @@ def timeseries_forecast(session_id: str, dataset_name: str, time_col: str, value
     )
     return json.dumps({"status": "success", "forecast": res, "chart_spec": chart_spec}, ensure_ascii=False)
 
-@mcp.tool(name="discover_insights", description="Automated insight discovery: orchestrates Analysis Actions (anomaly/correlation/dominance/trend) into ranked insights, an Insight Graph, and a data-story narrative. Rank is severity unless DATA_AGENT_LLM_BASE_URL is set, in which case the endpoint reorders ids from evidence fields and falls back to severity. Optional intent biases which actions run.")
-def discover_insights(session_id: str, dataset_name: str, intent: Optional[str] = None, target_metric: Optional[str] = None, category_col: Optional[str] = None, time_col: Optional[str] = None, max_insights: int = 8) -> str:
-    res = _discover_insights(session_id, dataset_name, intent=intent, target_metric=target_metric, category_col=category_col, time_col=time_col, max_insights=max_insights)
+@mcp.tool(name="discover_insights", description="Automated insight discovery: orchestrates Analysis Actions (anomaly/correlation/dominance/trend) into ranked insights, an Insight Graph, and a data-story narrative. Rank is severity unless DATA_AGENT_LLM_BASE_URL is set, in which case the endpoint reorders ids from evidence fields and falls back to severity. Optional intent biases which actions run. outlier_method is z_score (default), iqr, or mad (robust to heavy tails; a constant column or MAD=0 is reported in caveats as not evaluable). Each insight keeps legacy `evidence` and adds `evidence_v2` (schema_version 2.0, causal_claim=false). The result adds `next_actions`: request templates for compare_metric, decompose_change (mode=dimension, plus mode=ratio_dimension when ratio semantics are plausible) and analyze_sensitivity (method=mad). Each template lists `caller_must_fill` paths (window dates and time.complete_until); the engine never fills the completeness watermark, the caller must replace those placeholders before calling the tool.")
+def discover_insights(session_id: str, dataset_name: str, intent: Optional[str] = None, target_metric: Optional[str] = None, category_col: Optional[str] = None, time_col: Optional[str] = None, max_insights: int = 8, outlier_method: str = "z_score") -> str:
+    res = _discover_insights(session_id, dataset_name, intent=intent, target_metric=target_metric, category_col=category_col, time_col=time_col, max_insights=max_insights, outlier_method=outlier_method)
     return json.dumps({"status": "success", "insight_report": res}, ensure_ascii=False)
 
 # ---------------- Trace Ingestion (Path B) ----------------
@@ -871,7 +871,7 @@ def import_excel_or_csv(
     }, ensure_ascii=False)
 
 
-@mcp.tool(name='discover_business_report', description='Inspect a session dataset and suggest field mappings and latest comparison windows. Suggestions are candidates, not business semantics. Reuse session_id from import/connect. No external writes.')
+@mcp.tool(name='discover_business_report', description='Inspect a session dataset and suggest field mappings and latest comparison windows. Returns ranked metric_candidates/time_candidates (ID-like columns are excluded from the preferred metric), table endorsement status and context_hints (guides and registered metrics). Suggestions are candidates, not business semantics. Ratios, balances and distinct counts are not additive: use compare_metric or decompose_change (mode=ratio_dimension for rate by dimension) for them. Reuse session_id from import/connect. No external writes.')
 def discover_business_report(session_id: str, dataset_name: str, grain: str = 'month') -> str:
     from app.operators.business_report import discover_report
     return json.dumps(discover_report(session_id,dataset_name,grain),ensure_ascii=False,default=str)

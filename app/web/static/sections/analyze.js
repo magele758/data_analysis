@@ -143,11 +143,11 @@
       label: '异常',
       method: 'POST',
       path: '/api/v1/insights/outliers',
-      hint: 'z 分数、四分位距或孤立森林。',
+      hint: 'z 分数、四分位距、稳健 MAD 或孤立森林；MAD 为 0 时不可评估。',
       fields: [
         { name: 'metric', label: '指标', type: 'text', required: true, placeholder: 'sales' },
         { name: 'dimension_cols', label: '维度列', type: 'list', placeholder: 'region, category' },
-        { name: 'method', label: '方法', type: 'select', options: [['z_score', 'z 分数'], ['iqr', '四分位距'], ['isolation_forest', '孤立森林']], defaultValue: 'z_score' },
+        { name: 'method', label: '方法', type: 'select', options: [['z_score', 'z 分数'], ['iqr', '四分位距'], ['mad', '稳健 MAD'], ['isolation_forest', '孤立森林']], defaultValue: 'z_score' },
         { name: 'threshold', label: '阈值', type: 'number', defaultValue: '3', step: '0.1' },
         { name: 'top_k', label: '样本条数', type: 'number', defaultValue: '10', min: '1', step: '1' }
       ]
@@ -342,7 +342,8 @@
         { name: 'target_metric', label: '目标指标', type: 'text', placeholder: 'amount' },
         { name: 'category_col', label: '类别列', type: 'text', placeholder: 'region' },
         { name: 'time_col', label: '时间列', type: 'text', placeholder: 'order_date' },
-        { name: 'max_insights', label: '条数上限', type: 'number', defaultValue: '8', min: '1', step: '1' }
+        { name: 'max_insights', label: '条数上限', type: 'number', defaultValue: '8', min: '1', step: '1' },
+        { name: 'outlier_method', label: '异常方法', type: 'select', options: [['z_score', 'z 分数'], ['iqr', '四分位距'], ['mad', '稳健 MAD']], defaultValue: 'z_score' }
       ]
     }
   ];
@@ -1004,6 +1005,28 @@
         + (edge && edge.relation ? '（' + edge.relation + '）' : '')));
     });
     resultEl.appendChild(graphBlock);
+
+    var actions = Array.isArray(data.next_actions) ? data.next_actions : [];
+    if (actions.length) {
+      var actionBlock = el('section', 'sec-analyze-block');
+      actionBlock.appendChild(el('h4', 'sec-analyze-block-title', '下一步（契约工具，' + actions.length + '）'));
+      actionBlock.appendChild(el('p', 'sec-analyze-note', '模板里的待填项必须由你确认后替换；完整性水位 time.complete_until 不会被自动填写。'));
+      actions.forEach(function (action) {
+        var card = el('div', 'sec-analyze-block');
+        var tpl = action && action.request_template ? action.request_template : {};
+        var mode = tpl.mode ? '（mode=' + tpl.mode + '）' : '';
+        card.appendChild(el('h4', 'sec-analyze-block-title', String(action && action.tool || '工具') + mode));
+        if (action && action.reason) card.appendChild(el('p', 'sec-analyze-summary', String(action.reason)));
+        var fill = Array.isArray(action && action.caller_must_fill) ? action.caller_must_fill : [];
+        if (fill.length) card.appendChild(el('p', 'sec-analyze-note', '待填项：' + fill.join('、')));
+        var details = el('details', 'result-source');
+        details.appendChild(el('summary', '', '请求模板预览'));
+        details.appendChild(el('pre', 'sec-analyze-pre', JSON.stringify(tpl, null, 2)));
+        card.appendChild(details);
+        actionBlock.appendChild(card);
+      });
+      resultEl.appendChild(actionBlock);
+    }
 
     var notes = el('section', 'sec-analyze-block');
     notes.appendChild(el('h4', 'sec-analyze-block-title', '说明'));

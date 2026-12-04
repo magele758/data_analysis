@@ -31,9 +31,11 @@ def detect_outliers(
     rows_used = int(len(df))
 
     vals = df[metric].values
-    mean_v = float(np.mean(vals))
-    std_v = float(np.std(vals))
+    mean_v = float(np.mean(vals)) if rows_used else 0.0
+    std_v = float(np.std(vals)) if rows_used else 0.0
     outlier_rows = []
+    extra: Dict[str, Any] = {}
+    extra_caveats: List[str] = []
 
     if method.lower() == "z_score":
         z_scores = (vals - mean_v) / (std_v if std_v > 0 else 1.0)
@@ -77,7 +79,37 @@ def detect_outliers(
                 item["dimensions"] = {d: str(r[d]) for d in dimension_cols}
             outlier_rows.append(item)
 
-    if method.lower() not in {"z_score", "iqr", "isolation_forest"}:
+    elif method.lower() == "mad":
+        # Modified z-score (Iglewicz-Hoaglin): 0.6745 * |x - median| / MAD, MAD = median(|x - median|).
+        median_v = float(np.median(vals)) if rows_used else 0.0
+        mad_v = float(np.median(np.abs(vals - median_v))) if rows_used else 0.0
+        if rows_used == 0 or mad_v == 0.0:
+            # A constant column or >=50% identical values has no robust scale. Never report "0 outliers" as if it passed.
+            population_count = 0
+            reason = "no non-null rows" if rows_used == 0 else "MAD=0 (constant column or >=50% identical values)"
+            extra_caveats.append(
+                f"MAD outlier detection is not evaluable: {reason}; 不可评估, outlier_count=0 does not mean the column is clean. Try method='iqr' or 'z_score'."
+            )
+            extra = {"evaluable": False, "baseline_median": round(median_v, 6), "baseline_mad": 0.0}
+        else:
+            mod_z = 0.6745 * (vals - median_v) / mad_v
+            df["_mod_z"] = mod_z
+            df["_abs_mod_z"] = np.abs(mod_z)
+            outliers_df = df[df["_abs_mod_z"] >= threshold].sort_values(by="_abs_mod_z", ascending=False)
+            population_count = int(len(outliers_df))
+            for _, r in outliers_df.head(top_k).iterrows():
+                item = {
+                    "value": float(r[metric]),
+                    "modified_z_score": round(float(r["_mod_z"]), 2),
+                    "deviation_from_median": round(float(r[metric] - median_v), 2),
+                }
+                if dimension_cols:
+                    item["dimensions"] = {d: str(r[d]) for d in dimension_cols}
+                outlier_rows.append(item)
+            extra = {"evaluable": True, "baseline_median": round(median_v, 6), "baseline_mad": round(mad_v, 6)}
+            extra_caveats.append("MAD uses modified z-score 0.6745*|x-median|/MAD; robust to heavy tails.")
+
+    if method.lower() not in {"z_score", "iqr", "isolation_forest", "mad"}:
         population_count = 0
     return {
         "metric": metric,
@@ -87,6 +119,7 @@ def detect_outliers(
         "outlier_count": int(population_count),
         "outlier_sample_size": len(outlier_rows),
         "outliers": outlier_rows,
+        **extra,
         "evidence": evidence(
             operator="outlier_detection",
             method=method,
@@ -95,6 +128,6 @@ def detect_outliers(
             rows_used=rows_used,
             nulls_dropped=rows_scanned - rows_used,
             duration_ms=clock.ms(),
-            caveats=["outlier_count is the full population. outliers is the top-k sample."],
+            caveats=["outlier_count is the full population. outliers is the top-k sample."] + extra_caveats,
         ),
     }
