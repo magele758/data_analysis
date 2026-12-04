@@ -36,7 +36,13 @@ class AnalysisResponse(BaseModel):
             "order_selection (mode, selected_order, selected_aic, budget_exhausted, candidates[order, aic, converged, optional fallback]), "
             "calendar (status, step, seasonal_period, missing_periods, gap_policy; irregular calendars add off_grid_points), "
             "and holdout (model_mape, naive_mape, seasonal_naive_mape are null when undefined; "
-            "holdout_selected_order is the order re-selected on the training window only)."
+            "holdout_selected_order is the order re-selected on the training window only). "
+            "spss_regression: Ridge adds `alpha` (full precision float), "
+            "`alpha_selection` ('fixed'|'ridge_cv'|'not_applicable'; a constant target without `alpha` gives alpha=null, 'not_applicable', no cross-validation) and `inference`='not_provided' (no p-values/CIs). "
+            "OLS adds `multicollinearity_vif` (centered VIF; perfect collinearity gives vif=null, "
+            "multicollinearity_warning=true, vif_infinite=true) and, when any VIF > 10, `suggested_next` "
+            "{tool:'spss_regression_analysis', endpoint:'/api/v1/tools/spss_regression', model_type:'ridge', "
+            "dependent_var, independent_vars, reason}. Regression reports are strict JSON: non-finite numbers are null."
         ),
     )
     data_preview: Optional[List[Dict[str, Any]]] = None

@@ -198,21 +198,31 @@ def variance_decomposition(
     res = run_variance_decomposition(session_id, dataset_name, metric, dimensions, filters)
     return json.dumps({"status": "success", "variance_decomposition": res}, ensure_ascii=False)
 
-@mcp.tool(name="spss_regression_analysis", description="Run OLS or Logistic regression with full diagnostic battery (R2, F-test, VIF, DW residual test).")
+@mcp.tool(
+    name="spss_regression_analysis",
+    description=(
+        "Run ols, logistic, or ridge regression. OLS reports F-test, centered VIF (non-finite VIF is null with vif_infinite=true), "
+        "and residual diagnostics; VIF > 10 adds suggested_next naming this tool and the REST endpoint with model_type='ridge'. "
+        "alpha must be finite and > 0 for every model_type when given (error otherwise); Ridge uses it as the L2 strength or selects one via RidgeCV when omitted for a non-constant target; a constant dependent variable with alpha omitted skips cross-validation and returns alpha=null, alpha_selection='not_applicable'. "
+        "Ridge reports training R², the full-precision alpha and coefficients without coefficient p-values or confidence intervals "
+        "(inference='not_provided'). Rejects > 40 predictors or > 5,000,000 cells before loading data."
+    ),
+)
 def spss_regression_analysis(
     session_id: str,
     dataset_name: str,
     dependent_var: str,
     independent_vars: List[str],
-    model_type: str = "ols"
+    model_type: str = "ols",
+    alpha: Optional[float] = None,
 ) -> str:
-    res = run_spss_regression(session_id, dataset_name, dependent_var, independent_vars, model_type)
+    res = run_spss_regression(session_id, dataset_name, dependent_var, independent_vars, model_type, alpha=alpha)
     summary = NarrativeBuilder.generate_regression_narrative(res)
     return json.dumps({
         "status": "success",
         "summary": summary,
         "model_report": res
-    }, ensure_ascii=False)
+    }, ensure_ascii=False, allow_nan=False)
 
 def _sanitize_json(obj):
     """Recursively replace NaN/Inf floats with None so the payload is strict JSON."""

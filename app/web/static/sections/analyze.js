@@ -119,11 +119,12 @@
       label: '回归',
       method: 'POST',
       path: '/api/v1/tools/spss_regression',
-      hint: '线性或逻辑回归。响应不含散点图。',
+      hint: '支持线性 OLS、逻辑回归和岭回归。岭回归标准化自变量，返回训练 R² 和系数，不提供系数 p 值或置信区间。',
       fields: [
         { name: 'dependent_var', label: '因变量', type: 'text', required: true, placeholder: 'sales' },
         { name: 'independent_vars', label: '自变量', type: 'list', required: true, placeholder: 'price, qty' },
-        { name: 'model_type', label: '模型', type: 'select', options: [['ols', '线性 OLS'], ['logistic', '逻辑回归']], defaultValue: 'ols' }
+        { name: 'model_type', label: '模型', type: 'select', options: [['ols', '线性 OLS'], ['logistic', '逻辑回归'], ['ridge', '岭回归 Ridge']], defaultValue: 'ols' },
+        { name: 'alpha', label: 'L2 正则化强度', type: 'number', min: '0', step: 'any', placeholder: '仅岭回归生效，留空自动 RidgeCV' }
       ]
     },
     {

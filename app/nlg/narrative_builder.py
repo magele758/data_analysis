@@ -1,3 +1,4 @@
+import math
 from typing import Dict, Any, List
 import jinja2
 
@@ -113,37 +114,69 @@ class NarrativeBuilder:
 
         return f"{verdict} {conclusion}"
 
+    @staticmethod
+    def _is_finite_number(value: Any) -> bool:
+        try:
+            return value is not None and not isinstance(value, bool) and math.isfinite(float(value))
+        except (TypeError, ValueError):
+            return False
+
     @classmethod
     def generate_regression_narrative(cls, reg_data: Dict[str, Any]) -> str:
+        model_type = str(reg_data.get("model_type") or "")
+        if "ridge" in model_type.lower() or reg_data.get("inference") == "not_provided":
+            r2 = reg_data.get("r_squared")
+            r2_text = f"{float(r2):.4f}" if cls._is_finite_number(r2) else "不可计算"
+            if reg_data.get("alpha_selection") in {"not_applicable", "constant_target"}:
+                return (
+                    f"【岭回归】自变量标准化后拟合，训练 R²={r2_text}。"
+                    "「目标为常数，无需正则化选参」。"
+                    "L2 正则化使系数估计存在偏置，模型不提供系数 p 值或置信区间。"
+                )
+            alpha = reg_data.get("alpha")
+            # .6g matches formal_conclusion, so tiny alphas (1e-7) never collapse to 0.
+            alpha_text = f"{float(alpha):.6g}" if cls._is_finite_number(alpha) else "未记录"
+            selection = {"fixed": "手动指定", "ridge_cv": "RidgeCV 自动选择"}.get(
+                reg_data.get("alpha_selection"), "选取方式未记录"
+            )
+            return (
+                f"【岭回归】自变量标准化后拟合，训练 R²={r2_text}，alpha={alpha_text}（{selection}）。"
+                "L2 正则化使系数估计存在偏置，模型不提供系数 p 值或置信区间。"
+            )
+
         coefs = reg_data.get("coefficients", [])
         sig_vars = [c["variable"] for c in coefs if c.get("significant") and c["variable"] != "const"]
-        model_type = str(reg_data.get("model_type") or "")
         is_logistic = "logistic" in model_type.lower() or (
             "pseudo_r_squared" in reg_data and "r_squared" not in reg_data
         )
         if is_logistic:
-            pseudo = reg_data.get("pseudo_r_squared", 0.0)
-            llr_p = reg_data.get("llr_p_value", 1.0)
-            parts = [
-                f"【二元 Logistic 回归】Pseudo R²={pseudo:.4f}，似然比检验 p={llr_p:.4e} "
-                f"(模型{'显著有效' if llr_p < 0.05 else '不显著'})。"
-            ]
+            pseudo = reg_data.get("pseudo_r_squared")
+            llr_p = reg_data.get("llr_p_value")
+            pseudo_text = f"{pseudo:.4f}" if cls._is_finite_number(pseudo) else "不可计算"
+            if cls._is_finite_number(llr_p):
+                llr_text = f"似然比检验 p={llr_p:.4e} (模型{'显著有效' if llr_p < 0.05 else '不显著'})。"
+            else:
+                llr_text = "似然比检验 p 值不可计算（自由度不足或无法评估），不作显著性判断。"
+            parts = [f"【二元 Logistic 回归】Pseudo R²={pseudo_text}，{llr_text}"]
             if sig_vars:
                 parts.append(f"其中显著自变量包含：{', '.join(sig_vars)}。")
             return " ".join(parts)
 
-        r2 = reg_data.get("r_squared", 0.0)
-        f_p = reg_data.get("f_p_value", 1.0)
+        r2 = reg_data.get("r_squared")
+        f_p = reg_data.get("f_p_value")
+        r2_text = f"{r2:.4f}" if cls._is_finite_number(r2) else "不可计算"
+        if cls._is_finite_number(f_p):
+            f_text = f"全局显著性 F 检验 p={f_p:.4e} (模型{'显著有效' if f_p < 0.05 else '不显著'})。"
+        else:
+            f_text = "全局显著性 F 检验 p 值不可计算（自由度不足或无法评估），不作显著性判断。"
         vifs = reg_data.get("multicollinearity_vif", [])
         vif_warns = [v["variable"] for v in vifs if v.get("multicollinearity_warning")]
 
-        parts = [
-            f"【多元线性回归模型诊断】模型拟合优度 R²={r2:.4f}，全局显著性 F 检验 p={f_p:.4e} (模型{'显著有效' if f_p<0.05 else '不显著'})。"
-        ]
+        parts = [f"【多元线性回归模型诊断】模型拟合优度 R²={r2_text}，{f_text}"]
         if sig_vars:
             parts.append(f"其中对因变量产生显著影响的核心自变量包含：{', '.join(sig_vars)}。")
         if vif_warns:
-            parts.append(f"⚠️ 计量预警：变量 {', '.join(vif_warns)} 的 VIF 因子超过 10，存在严重多重共线性，建议进行变量剔除或岭回归。")
+            parts.append(f"⚠️ 计量预警：变量 {', '.join(vif_warns)} 的 VIF 因子超过 10（或完全共线、VIF 无穷大），存在严重多重共线性，建议进行变量剔除或岭回归。")
         return " ".join(parts)
 
     @classmethod

@@ -73,7 +73,11 @@ class RegressionRequest(BaseModel):
     dataset_name: str
     dependent_var: str
     independent_vars: List[str]
-    model_type: str = Field("ols", description="'ols' or 'logistic'")
+    model_type: str = Field("ols", description="'ols', 'logistic', or 'ridge'")
+    alpha: Optional[float] = Field(
+        None, gt=0, allow_inf_nan=False,
+        description="Finite alpha > 0, validated for every model_type (non-finite or <= 0 returns 422). Used as the L2 strength for model_type='ridge'; omit to select via RidgeCV for a non-constant target; if the dependent variable is constant and alpha is omitted, cross-validation is skipped and alpha=null, alpha_selection='not_applicable' is returned. Ignored by ols/logistic.",
+    )
 
 class OutliersRequest(BaseModel):
     session_id: str
