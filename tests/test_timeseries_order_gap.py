@@ -10,6 +10,7 @@ from statsmodels.tools.sm_exceptions import ConvergenceWarning
 from statsmodels.tsa.arima.model import ARIMA as RealARIMA
 
 from app.cluster.session_manager import SessionManager
+from app.config import settings
 from app.main import app
 from app.mcp_server import timeseries_forecast
 from app.operators.mining import timeseries as ts
@@ -22,6 +23,17 @@ from app.operators.mining.timeseries import (
 
 SID = "p2a_ts_order_gap"
 API_KEY = "test-key-12345"
+
+
+def _rest_client(monkeypatch):
+    """Accept API_KEY for this test only.
+
+    Pytest imports every listed module before any test runs. Other files assign
+    settings.API_KEYS at import, which replaces DATA_AGENT_API_KEYS. Pinning the
+    key here keeps the REST calls independent of collection order.
+    """
+    monkeypatch.setattr(settings, "API_KEYS", API_KEY)
+    return TestClient(app, headers={"X-API-Key": API_KEY})
 
 
 @pytest.fixture(scope="module")
@@ -97,7 +109,7 @@ def test_auto_order_prefers_low_aic_on_ar1_and_random_walk(con):
     assert walk_result["selected_order"][1] == 1
 
 
-def test_gap_policy_error_raises_and_rest_returns_400(con):
+def test_gap_policy_error_raises_and_rest_returns_400(con, monkeypatch):
     rows = []
     for day in range(1, 16):
         if day == 8:
@@ -108,7 +120,7 @@ def test_gap_policy_error_raises_and_rest_returns_400(con):
         run_timeseries_forecast(
             SID, "p2a_gap_days", "day", "sales", horizon=2, gap_policy="error"
         )
-    client = TestClient(app, headers={"X-API-Key": API_KEY})
+    client = _rest_client(monkeypatch)
     response = client.post("/api/v1/tools/timeseries", json={
         "session_id": SID,
         "dataset_name": "p2a_gap_days",
@@ -243,7 +255,7 @@ def test_convergence_warning_is_written_to_caveats(con, monkeypatch):
     assert result["order_selection"]["candidates"][0]["converged"] is False
 
 
-def test_fixed_defaults_match_across_engine_rest_and_mcp(con):
+def test_fixed_defaults_match_across_engine_rest_and_mcp(con, monkeypatch):
     rows = [(index + 1, 10.0 + index) for index in range(18)]
     _insert_index(con, "p2a_fixed", rows)
     direct = run_timeseries_forecast(SID, "p2a_fixed", "day", "sales", horizon=3, model_type="arima")
@@ -253,7 +265,7 @@ def test_fixed_defaults_match_across_engine_rest_and_mcp(con):
     assert direct["evidence"]["method"] == "arima"
     assert direct["calendar"]["status"] == "not_a_date"
 
-    client = TestClient(app, headers={"X-API-Key": API_KEY})
+    client = _rest_client(monkeypatch)
     response = client.post("/api/v1/tools/timeseries", json={
         "session_id": SID,
         "dataset_name": "p2a_fixed",
