@@ -421,7 +421,19 @@ def api_rfm(req: RFMRequest):
 
 @app.post("/api/v1/tools/timeseries", response_model=AnalysisResponse)
 def api_timeseries(req: TimeSeriesRequest):
-    res = run_timeseries_forecast(req.session_id, req.dataset_name, req.time_col, req.value_col, req.horizon, req.model_type)
+    try:
+        res = run_timeseries_forecast(
+            req.session_id,
+            req.dataset_name,
+            req.time_col,
+            req.value_col,
+            req.horizon,
+            req.model_type,
+            order=req.order,
+            gap_policy=req.gap_policy,
+        )
+    except ValueError as exc:
+        raise _client_error(exc) from exc
     chart_spec = ChartSpecBuilder.build_time_series_forecast_chart(
         res.get("historical_preview") or [],
         res.get("forecasts") or [],

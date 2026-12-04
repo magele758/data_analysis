@@ -227,12 +227,14 @@
       label: '时序预测',
       method: 'POST',
       path: '/api/v1/tools/timeseries',
-      hint: '至少 10 个时间点。非 ARIMA 时服务端用指数平滑。',
+      hint: '至少 10 个时间点。非 ARIMA 时服务端用指数平滑。阶数默认固定 (1,1,1)。缺口默认补零。',
       fields: [
         { name: 'time_col', label: '时间列', type: 'text', required: true, placeholder: 'month' },
         { name: 'value_col', label: '数值列', type: 'text', required: true, placeholder: 'sales' },
         { name: 'horizon', label: '预测步数', type: 'number', defaultValue: '12', min: '1', step: '1' },
-        { name: 'model_type', label: '模型', type: 'select', options: [['arima', 'ARIMA'], ['holt', '指数平滑']], defaultValue: 'arima' }
+        { name: 'model_type', label: '模型', type: 'select', options: [['arima', 'ARIMA'], ['holt', '指数平滑']], defaultValue: 'arima' },
+        { name: 'order', label: '阶数', type: 'select', options: [['fixed', '固定 (1,1,1)'], ['auto', '自动 AIC 选阶']], defaultValue: 'fixed' },
+        { name: 'gap_policy', label: '缺口', type: 'select', options: [['zero', '补零'], ['interpolate', '线性插值'], ['error', '遇缺口报错']], defaultValue: 'zero' }
       ]
     },
     {
