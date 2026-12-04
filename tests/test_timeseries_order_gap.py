@@ -869,3 +869,90 @@ def test_holdout_fallback_failure_keeps_training_selection_notes(con, monkeypatc
     top = " ".join(result["evidence"]["caveats"])
     assert "ConvergenceWarning" in top
     assert "budget_exhausted=true" in top
+
+
+@pytest.mark.parametrize("time_name", ["row_count", "val"])
+def test_time_column_named_like_internal_alias_numeric_with_nulls(con, time_name):
+    table = f"p2a_alias_num_{time_name}"
+    con.execute(f'CREATE OR REPLACE TABLE {table} ("{time_name}" INTEGER, sales DOUBLE)')
+    payload = ", ".join(f"({index + 1}, {float(index + 1)})" for index in range(12))
+    con.execute(f"INSERT INTO {table} VALUES {payload}")
+    con.execute(f"INSERT INTO {table} VALUES (NULL, 901), (NULL, 902)")
+    result = run_timeseries_forecast(SID, table, time_name, "sales", horizon=2)
+    assert result["calendar"]["status"] == "irregular"
+    assert result["calendar"]["unparseable_time_rows"] == 2
+    assert result["evidence"]["rows_used"] == 14
+    assert "2 time key(s) are null or unparseable" in " ".join(result["evidence"]["caveats"])
+    assert {901.0, 902.0} <= {row["value"] for row in result["historical_preview"]}
+
+
+@pytest.mark.parametrize("time_name", ["row_count", "val"])
+def test_time_column_named_like_internal_alias_text_with_duplicate_bad_keys(con, time_name):
+    table = f"p2a_alias_txt_{time_name}"
+    start = pd.Timestamp("2024-01-03")
+    con.execute(f'CREATE OR REPLACE TABLE {table} ("{time_name}" VARCHAR, sales DOUBLE)')
+    payload = ", ".join(
+        f"('{(start + pd.Timedelta(days=7 * index)).date().isoformat()}', {float(index + 1)})"
+        for index in range(12)
+    )
+    con.execute(f"INSERT INTO {table} VALUES {payload}")
+    con.execute(f"INSERT INTO {table} VALUES (NULL, 101), (NULL, 102), ('bad', 103), ('bad', 104)")
+    result = run_timeseries_forecast(SID, table, time_name, "sales", horizon=2)
+    assert result["calendar"]["status"] == "irregular"
+    assert result["calendar"]["unparseable_time_rows"] == 4
+    assert result["evidence"]["rows_used"] == 16
+    assert "4 time key(s) are null or unparseable" in " ".join(result["evidence"]["caveats"])
+
+
+def test_calendar_spine_never_treats_time_column_as_row_count():
+    frame = pd.DataFrame({
+        "row_count": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, None, None],
+        "val": [float(index) for index in range(14)],
+    })
+    _vals, report = _calendar_spine(frame, "row_count")
+    assert report["unparseable_time_rows"] == 2
+
+
+def test_unparseable_rows_keep_ungrouped_preview_and_chart(con, monkeypatch):
+    start = pd.Timestamp("2024-01-03")
+    rows = [((start + pd.Timedelta(days=7 * index)).date().isoformat(), float(index + 1)) for index in range(12)]
+    _insert(con, "p2a_dup_preview", rows)
+    con.execute("INSERT INTO p2a_dup_preview VALUES (NULL, 101), (NULL, 102), ('bad', 103), ('bad', 104)")
+    client = _rest_client(monkeypatch)
+    response = client.post("/api/v1/tools/timeseries", json={
+        "session_id": SID,
+        "dataset_name": "p2a_dup_preview",
+        "time_col": "day",
+        "value_col": "sales",
+        "horizon": 2,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    preview = [row["value"] for row in body["statistics"]["historical_preview"]]
+    assert len(preview) == 16
+    assert {101.0, 102.0, 103.0, 104.0} <= set(preview)
+    assert 203.0 not in preview and 207.0 not in preview
+    chart = [row["val"] for row in body["chart_spec"]["data"]["values"] if row["type"] == "Historical"]
+    assert {101.0, 102.0, 103.0, 104.0} <= set(chart)
+    assert 203.0 not in chart and 207.0 not in chart
+
+
+def test_holdout_forecast_exception_keeps_converged_fit_status(con, monkeypatch):
+    full_len = 30
+
+    class _RaisingForecast(_InstantForecast):
+        def forecast(self, steps):
+            raise RuntimeError("simulated forecast failure")
+
+    def fake_fit(series, order):
+        fit = _InstantForecast(tuple(order)) if len(series) >= full_len else _RaisingForecast(tuple(order))
+        return fit, fit.aic, True, []
+
+    monkeypatch.setattr(ts, "_fit_arima", fake_fit)
+    _insert_index(con, "p2a_holdout_fc_raise", [(index + 1, 10.0 + index + (index % 3)) for index in range(full_len)])
+    result = run_timeseries_forecast(SID, "p2a_holdout_fc_raise", "day", "sales", horizon=2, order="auto")
+    holdout = result["holdout"]
+    assert holdout["status"] == "failed"
+    assert holdout["converged"] is True
+    assert "converged=false" not in holdout.get("caveat", "")
+    assert "converged=false" not in " ".join(result["evidence"]["caveats"])

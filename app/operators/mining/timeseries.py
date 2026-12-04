@@ -52,7 +52,7 @@ def run_timeseries_forecast(
     clock = Stopwatch()
     val_ref = safe_ident(value_col)
     sql = f"""
-    SELECT {safe_ident(time_col)}, SUM({val_ref}) AS val, COUNT(*) AS row_count
+    SELECT {safe_ident(time_col)} AS "__ts_time", SUM({val_ref}) AS "__ts_val", COUNT(*) AS "__ts_row_count"
     FROM {safe_table_ref(dataset_name)}
     WHERE {val_ref} IS NOT NULL
     GROUP BY 1
@@ -61,14 +61,16 @@ def run_timeseries_forecast(
     df = con.execute(sql).df()
     vals, raw_vals, calendar = _calendar_spine_full(df, time_col, gap_policy)
     sql_used = [sql]
-    if int(calendar.get("unparseable_time_rows", 0) or 0) > 0:
+    unparseable_rows = int(calendar.get("unparseable_time_rows", 0) or 0)
+    if unparseable_rows > 0:
         # GROUP BY would merge NULL / identical invalid keys and shrink the series.
         raw_sql = (
-            f"SELECT {val_ref} AS val FROM {safe_table_ref(dataset_name)} "
+            f'SELECT {safe_ident(time_col)} AS "__ts_time", {val_ref} AS "__ts_val" '
+            f"FROM {safe_table_ref(dataset_name)} "
             f"WHERE {val_ref} IS NOT NULL ORDER BY {safe_ident(time_col)} ASC NULLS LAST"
         )
-        raw_df = con.execute(raw_sql).df()
-        vals = np.asarray(raw_df["val"].values, dtype=float)
+        df = con.execute(raw_sql).df()
+        vals = np.asarray(df["__ts_val"].values, dtype=float)
         raw_vals = vals
         sql_used.append(raw_sql)
     rows_scanned = int(con.execute(f"SELECT COUNT(*) FROM {safe_table_ref(dataset_name)}").fetchone()[0])
@@ -183,7 +185,9 @@ def run_timeseries_forecast(
         "forecasts": forecast_items,
         "holdout": holdout,
         "calendar": calendar,
-        "historical_preview": [{"time": str(df[time_col].iloc[i]), "value": round(float(df['val'].iloc[i]), 2)} for i in range(min(15, len(df)))],
+        "historical_preview": _historical_preview(
+            df, time_col, limit=200 if unparseable_rows else 15
+        ),
         "evidence": evidence(
             operator="timeseries_forecast",
             method=model_type,
@@ -194,6 +198,30 @@ def run_timeseries_forecast(
             caveats=caveats,
         ),
     }
+
+
+def _pick_col(df, *names: str):
+    for name in names:
+        if name in df.columns:
+            return name
+    return None
+
+
+def _time_name(df, time_col: str) -> str:
+    return _pick_col(df, "__ts_time", time_col) or df.columns[0]
+
+
+def _val_name(df) -> str:
+    return _pick_col(df, "__ts_val", "val") or df.columns[1]
+
+
+def _historical_preview(df, time_col: str, limit: int = 15) -> List[Dict[str, Any]]:
+    t_name, v_name = _time_name(df, time_col), _val_name(df)
+    times, values = df[t_name], df[v_name]
+    return [
+        {"time": str(times.iloc[i]), "value": round(float(values.iloc[i]), 2)}
+        for i in range(min(limit, len(df)))
+    ]
 
 
 def _calendar_spine(df, time_col: str, gap_policy: str = "zero"):
@@ -218,15 +246,20 @@ def _calendar_spine_full(df, time_col: str, gap_policy: str = "zero"):
         raise ValueError(
             f"gap_policy must be one of {sorted(_GAP_POLICIES)}, got {gap_policy!r}."
         )
-    observed = np.asarray(df["val"].values, dtype=float)
+    t_name, v_name = _time_name(df, time_col), _val_name(df)
+    observed = np.asarray(df[v_name].values, dtype=float)
     report = {"status": "not_a_date", "missing_periods": None, "seasonal_period": None, "step": None}
-    series = df[time_col]
-    has_counts = "row_count" in df.columns
+    series = df[t_name]
+    # Never mistake the time column itself for the row-count column.
+    count_name = _pick_col(df, "__ts_row_count")
+    if count_name is None and "row_count" in df.columns and "row_count" not in (t_name, v_name):
+        count_name = "row_count"
+    has_counts = count_name is not None
 
     def _bad_rows(mask) -> int:
         # Rows are counted from the raw table, not from GROUP BY buckets.
         if has_counts:
-            return int(df.loc[mask, "row_count"].sum())
+            return int(df.loc[mask, count_name].sum())
         return int(mask.sum())
 
     if pd.api.types.is_numeric_dtype(series):
@@ -598,15 +631,15 @@ def _holdout_comparison(
     holdout_converged: Optional[bool] = None
     selection_notes: List[str] = []
 
-    def _failed(reason: str) -> Dict[str, Any]:
+    def _failed(reason: str, converged: Optional[bool] = False) -> Dict[str, Any]:
         out: Dict[str, Any] = {
             "status": "failed",
             "reason": reason,
-            "converged": False,
+            "converged": converged,
             "holdout_budget_exhausted": holdout_budget_exhausted,
             "selection_notes": list(selection_notes),
         }
-        alerts = _holdout_alerts(False, selection_notes)
+        alerts = _holdout_alerts(converged, selection_notes)
         if alerts:
             out["caveat"] = " ".join(alerts)
         return out
@@ -640,7 +673,12 @@ def _holdout_comparison(
         holdout_budget_exhausted = holdout_budget_exhausted or any(
             "budget_exhausted=true" in note for note in selection_notes
         )
-        return _failed(str(exc))
+        # Keep a convergence verdict already read from a fit; a later forecast()
+        # error must not turn a converged fit into converged=false.
+        return _failed(
+            str(exc),
+            holdout_converged if holdout_converged is not None else False,
+        )
     seasonal = None
     if seasonal_period and 1 < seasonal_period <= len(train):
         seasonal = np.array([
