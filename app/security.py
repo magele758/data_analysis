@@ -118,10 +118,14 @@ class APIKeyPrefixMiddleware:
     def _is_protected(self, path: str) -> bool:
         if not self.prefix:
             return True
-        # Drop control characters so "/mcp\n" or "/mcp/\r" cannot dodge the prefix check.
-        cleaned = "".join(ch for ch in path if ch.isprintable() and not ch.isspace())
-        return any(
-            p == self.prefix or p.startswith(self.prefix + "/") for p in (path, cleaned)
+        # Never delete whitespace inside the path: "/m cp" is not the MCP mount.
+        # Trailing CR/LF/NUL is the only extra match, covering the Python regex `$`
+        # newline case ("/mcp\n"). Anything that actually reaches the mounted MCP
+        # app is still authenticated by the inner guard (path_prefix="/").
+        return (
+            path == self.prefix
+            or path.startswith(self.prefix + "/")
+            or path.rstrip("\r\n\x00") == self.prefix
         )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:

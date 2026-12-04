@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from pathlib import Path
 from runpy import run_path
 from unittest.mock import Mock
@@ -10,12 +11,12 @@ from fastapi.testclient import TestClient
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 
-from app.catalog.context_studio import ContextStudio
+from app.catalog.context_studio import ContextStudio, get_context_studio
 from app.catalog.meta_registry import MetaRegistry
 from app.catalog.metadata_db import MetadataDB
 from app.cluster.session_manager import SessionManager
 from app.config import settings
-from app.copilot.analysis_trail import AnalysisTrailLedger
+from app.copilot.analysis_trail import AnalysisTrailLedger, get_trail_ledger
 from app.security import AuthConfigError, is_loopback_host
 
 APP_MAIN = Path(__file__).resolve().parents[1] / "app" / "main.py"
@@ -249,6 +250,39 @@ def test_mcp_encoded_path_variants_never_bypass_auth(make_app, path):
         assert resp.status_code in {401, 403}, resp.status_code
 
 
+def test_interior_space_is_not_mcp_and_trailing_newline_stays_unauthorized(make_app):
+    """`/m%20cp` is not the mount. `/mcp%0A` still cannot skip the key check."""
+    app = make_app()["app"]
+    with TestClient(app, base_url=BASE_URL, follow_redirects=False) as client:
+        spaced = client.post("/m%20cp", headers=MCP_HEADERS, json=INITIALIZE)
+        assert spaced.status_code == 404, spaced.text
+        newline = client.post("/mcp%0A", headers=MCP_HEADERS, json=INITIALIZE)
+        assert newline.status_code == 401, newline.text
+        assert newline.json() == {"detail": "Missing X-API-Key header"}
+        plain = client.post("/mcp", headers=MCP_HEADERS, json=INITIALIZE)
+        assert plain.status_code == 401, plain.text
+
+
+def test_is_protected_ignores_interior_whitespace_only():
+    from app.security import APIKeyPrefixMiddleware
+
+    guard = APIKeyPrefixMiddleware(lambda *_args: None, path_prefix="/mcp")
+    assert guard._is_protected("/mcp")
+    assert guard._is_protected("/mcp/")
+    assert guard._is_protected("/mcp/child")
+    assert guard._is_protected("/mcp\n")
+    assert guard._is_protected("/mcp\r\n")
+    assert guard._is_protected("/mcp\x00")
+    assert guard._is_protected("/mcp/\n")
+    assert not guard._is_protected("/m cp")
+    assert not guard._is_protected("/m\tcp")
+    assert not guard._is_protected("/mcp-other")
+    inner = APIKeyPrefixMiddleware(lambda *_args: None, path_prefix="/", require_keys=True)
+    assert inner.prefix == "" and inner.require_keys
+    assert inner._is_protected("/m cp")
+    assert inner._is_protected("/mcp\n")
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("path", ["/mcp\n", "/mcp\r", "/mcp/", "/mcp/\n", "/mcp"])
 async def test_direct_asgi_paths_require_key(make_app, path):
@@ -321,6 +355,196 @@ def test_drop_session_cleans_all_aux_stores_with_padded_id(monkeypatch, tmp_path
     _evict_session_aux_stores(padded)
     for store in stores:
         assert padded not in store and padded.strip() not in store
+
+
+def _fill_exact_aux(sid: str, token: str) -> dict:
+    from app.catalog.lineage_tracker import get_lineage_tracker
+    from app.catalog.meta_registry import TableAsset, get_meta_registry
+    from app.catalog.semantic_store import get_semantic_store
+    from app.transform.pipeline_dag import DAGModel, get_pipeline_engine
+
+    catalog = get_meta_registry(sid)
+    catalog.register_table(TableAsset(dataset_name=token, description=token))
+    trail = get_trail_ledger(sid)
+    trail.record_step(operator=token, summary=token)
+    dag = get_pipeline_engine(sid)
+    dag.register_model(DAGModel(name=token, sql=f"SELECT 1 AS {token}"))
+    lineage = get_lineage_tracker(sid)
+    lineage.record_dependency(f"src_{token}", token)
+    context = get_context_studio(sid)
+    semantic = get_semantic_store(sid)
+    return {
+        "catalog": catalog,
+        "trail": trail,
+        "dag": dag,
+        "lineage": lineage,
+        "context": context,
+        "semantic": semantic,
+    }
+
+
+def _assert_exact_intact(sid: str, token: str, filled: dict) -> None:
+    from app.catalog.lineage_tracker import _lineage_session_instances
+    from app.catalog.semantic_store import SemanticMetricStore
+    from app.transform.pipeline_dag import PipelineDAG
+
+    assert MetaRegistry._session_instances[sid] is filled["catalog"]
+    table = filled["catalog"].get_table(token)
+    assert table is not None and table.description == token
+    assert AnalysisTrailLedger._session_instances[sid] is filled["trail"]
+    assert [step.operator for step in filled["trail"].list_steps()] == [token]
+    assert PipelineDAG._session_instances[sid] is filled["dag"]
+    assert any(model.name == token and model.sql == f"SELECT 1 AS {token}" for model in filled["dag"].list_models())
+    assert _lineage_session_instances[sid] is filled["lineage"]
+    assert {"source": f"src_{token}", "target": token} in filled["lineage"].get_lineage_graph()["edges"]
+    assert ContextStudio._session_instances[sid] is filled["context"]
+    assert SemanticMetricStore._session_instances[sid] is filled["semantic"]
+
+
+def _assert_exact_gone(sid: str) -> None:
+    from app.catalog.lineage_tracker import _lineage_session_instances
+    from app.catalog.semantic_store import SemanticMetricStore
+    from app.transform.pipeline_dag import PipelineDAG
+
+    for mapping in (
+        MetaRegistry._session_instances,
+        AnalysisTrailLedger._session_instances,
+        ContextStudio._session_instances,
+        _lineage_session_instances,
+        SemanticMetricStore._session_instances,
+        PipelineDAG._session_instances,
+    ):
+        assert sid not in mapping
+
+
+def _register_kept_ontology(sid: str, name: str):
+    from app.ontology.object_type import ObjectType
+    from app.ontology.ontology_engine import get_ontology_engine
+
+    engine = get_ontology_engine(sid)
+    engine.register_object_type(
+        ObjectType(name=name, primary_key="id", backed_by_table="orders", description=name)
+    )
+    return engine
+
+
+@pytest.mark.parametrize("victim,survivor", [(" sales ", "sales"), ("sales", " sales ")])
+def test_sibling_session_aux_state_survives_close_of_the_other(victim, survivor):
+    from app.ontology.ontology_engine import OntologyEngine, get_ontology_engine
+
+    manager = SessionManager()
+    global_engine = OntologyEngine._session_instances.get("_global")
+    try:
+        manager.get_or_create_session(victim)
+        manager.get_or_create_session(survivor)
+        _fill_exact_aux(victim, "keep_victim")
+        survivor_state = _fill_exact_aux(survivor, "keep_survivor")
+        engine = _register_kept_ontology(survivor, "KeepSharedSale")
+        assert get_ontology_engine(victim) is engine
+        assert engine.session_id == "sales"
+
+        assert manager.drop_session(victim) is True
+        _assert_exact_gone(victim)
+        _assert_exact_intact(survivor, "keep_survivor", survivor_state)
+        assert OntologyEngine._session_instances.get("sales") is engine
+        kept = engine.get_object_type("KeepSharedSale")
+        assert kept is not None and kept.description == "KeepSharedSale"
+        assert OntologyEngine._session_instances.get("_global") is global_engine
+
+        assert manager.drop_session(survivor) is True
+        _assert_exact_gone(victim)
+        _assert_exact_gone(survivor)
+        assert "sales" not in OntologyEngine._session_instances
+        assert victim not in OntologyEngine._session_instances
+        assert OntologyEngine._session_instances.get("_global") is global_engine
+    finally:
+        manager.drop_session(victim)
+        manager.drop_session(survivor)
+
+
+def test_ttl_recovers_padded_session_without_touching_live_sibling():
+    from app.ontology.ontology_engine import OntologyEngine, get_ontology_engine
+
+    manager = SessionManager()
+    exact = "sales"
+    padded = " sales "
+    global_engine = OntologyEngine._session_instances.get("_global")
+    try:
+        exact_ctx = manager.get_or_create_session(exact)
+        padded_ctx = manager.get_or_create_session(padded)
+        exact_state = _fill_exact_aux(exact, "ttl_exact")
+        _fill_exact_aux(padded, "ttl_padded")
+        engine = _register_kept_ontology(exact, "KeepTtlSale")
+        assert get_ontology_engine(padded) is engine
+
+        padded_ctx.last_accessed_at = time.time() - (settings.SESSION_TTL_SECONDS + 30)
+        manager._cleanup_expired_sessions()
+
+        assert manager.get_session(padded) is None
+        _assert_exact_gone(padded)
+        _assert_exact_intact(exact, "ttl_exact", exact_state)
+        assert OntologyEngine._session_instances.get("sales") is engine
+        assert engine.get_object_type("KeepTtlSale") is not None
+        assert manager.get_session(exact) is exact_ctx
+
+        exact_ctx.last_accessed_at = time.time() - (settings.SESSION_TTL_SECONDS + 30)
+        manager._cleanup_expired_sessions()
+        assert manager.get_session(exact) is None
+        _assert_exact_gone(exact)
+        _assert_exact_gone(padded)
+        assert "sales" not in OntologyEngine._session_instances
+        assert OntologyEngine._session_instances.get("_global") is global_engine
+    finally:
+        manager.drop_session(exact)
+        manager.drop_session(padded)
+
+
+def test_ttl_clears_ontology_when_both_stripped_siblings_expire():
+    from app.ontology.ontology_engine import OntologyEngine
+
+    manager = SessionManager()
+    exact = "batch-sales"
+    padded = " batch-sales "
+    try:
+        exact_ctx = manager.get_or_create_session(exact)
+        padded_ctx = manager.get_or_create_session(padded)
+        _fill_exact_aux(exact, "batch_exact")
+        _fill_exact_aux(padded, "batch_padded")
+        engine = _register_kept_ontology(exact, "KeepBatchSale")
+        assert OntologyEngine._session_instances["batch-sales"] is engine
+        expired_at = time.time() - (settings.SESSION_TTL_SECONDS + 30)
+        exact_ctx.last_accessed_at = expired_at
+        padded_ctx.last_accessed_at = expired_at
+        manager._cleanup_expired_sessions()
+        assert manager.get_session(exact) is None
+        assert manager.get_session(padded) is None
+        _assert_exact_gone(exact)
+        _assert_exact_gone(padded)
+        assert "batch-sales" not in OntologyEngine._session_instances
+    finally:
+        manager.drop_session(exact)
+        manager.drop_session(padded)
+
+
+def test_padded_only_session_drop_clears_its_ontology_engine():
+    from app.ontology.ontology_engine import OntologyEngine
+
+    manager = SessionManager()
+    sid = "  padded-only  "
+    global_engine = OntologyEngine._session_instances.get("_global")
+    try:
+        assert manager.get_or_create_session(sid).session_id == sid
+        _fill_exact_aux(sid, "padded_only")
+        engine = _register_kept_ontology(sid, "PaddedOnlySale")
+        assert engine.session_id == "padded-only"
+        assert OntologyEngine._session_instances["padded-only"] is engine
+        assert manager.drop_session(sid) is True
+        _assert_exact_gone(sid)
+        assert sid not in OntologyEngine._session_instances
+        assert "padded-only" not in OntologyEngine._session_instances
+        assert OntologyEngine._session_instances.get("_global") is global_engine
+    finally:
+        manager.drop_session(sid)
 
 
 @pytest.mark.parametrize(

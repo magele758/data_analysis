@@ -4,7 +4,7 @@ import tempfile
 import time
 import uuid
 import threading
-from typing import Dict, Optional, Any, List
+from typing import Dict, Iterable, Optional, Any, List
 import duckdb
 import pyarrow as pa
 from app.engine.arrow_utils import ArrowUtils
@@ -203,58 +203,89 @@ def _redact_source(source_info: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             info[key] = "***"
     return info
 
-def _evict_session_aux_stores(session_id: str) -> None:
-    """Release per-session metadata/trail/DAG/ontology singletons when a session closes."""
-    if not session_id or session_id == "_global":
+def _evict_session_aux_stores(
+    session_id: str,
+    active_session_ids: Optional[Iterable[str]] = None,
+) -> None:
+    """Release per-session metadata/trail/DAG/ontology singletons when a session closes.
+
+    Catalog, trail, context, lineage, semantic, and DAG are stored under the exact
+    session_id. Only that key is removed, so closing ``" sales "`` cannot drop the
+    still-live ``"sales"`` entries. OntologyEngine stores ``session_id.strip()``;
+    that shared entry is removed only when no other live session strips to the
+    same id. ``_global`` is never removed.
+    ``active_session_ids`` is the set of sessions still registered after this id
+    has already been dropped. When omitted, the live SessionManager map is read.
+    """
+    if not isinstance(session_id, str) or not session_id or session_id == "_global":
         return
-    # Some stores (OntologyEngine) key on session_id.strip(); clear both forms.
-    stripped = session_id.strip()
-    keys = {session_id}
-    if stripped and stripped != "_global":
-        keys.add(stripped)
-    cleanups = []
+    exact_cleanups = []
     try:
         from app.copilot.analysis_trail import AnalysisTrailLedger
-        cleanups.append((AnalysisTrailLedger._lock, AnalysisTrailLedger._session_instances))
+        exact_cleanups.append((AnalysisTrailLedger._lock, AnalysisTrailLedger._session_instances))
     except Exception:
         pass
     try:
         from app.catalog.meta_registry import MetaRegistry
-        cleanups.append((MetaRegistry._lock, MetaRegistry._session_instances))
+        exact_cleanups.append((MetaRegistry._lock, MetaRegistry._session_instances))
     except Exception:
         pass
     try:
         from app.catalog.context_studio import ContextStudio
-        cleanups.append((ContextStudio._lock, ContextStudio._session_instances))
+        exact_cleanups.append((ContextStudio._lock, ContextStudio._session_instances))
     except Exception:
         pass
     try:
         from app.catalog.lineage_tracker import LineageTracker, _lineage_session_instances
-        cleanups.append((LineageTracker._lock, _lineage_session_instances))
+        exact_cleanups.append((LineageTracker._lock, _lineage_session_instances))
     except Exception:
         pass
     try:
         from app.catalog.semantic_store import SemanticMetricStore
-        cleanups.append((SemanticMetricStore._lock, SemanticMetricStore._session_instances))
+        exact_cleanups.append((SemanticMetricStore._lock, SemanticMetricStore._session_instances))
     except Exception:
         pass
     try:
         from app.transform.pipeline_dag import PipelineDAG
-        cleanups.append((PipelineDAG._lock, PipelineDAG._session_instances))
+        exact_cleanups.append((PipelineDAG._lock, PipelineDAG._session_instances))
     except Exception:
         pass
-    try:
-        from app.ontology.ontology_engine import OntologyEngine
-        cleanups.append((OntologyEngine._lock, OntologyEngine._session_instances))
-    except Exception:
-        pass
-    for lock, mapping in cleanups:
+    for lock, mapping in exact_cleanups:
         try:
             with lock:
-                for key in keys:
-                    mapping.pop(key, None)
+                mapping.pop(session_id, None)
         except Exception:
             pass
+
+    stripped = session_id.strip()
+    if not stripped or stripped == "_global":
+        return
+    if _stripped_id_still_active(session_id, stripped, active_session_ids):
+        return
+    try:
+        from app.ontology.ontology_engine import OntologyEngine
+        with OntologyEngine._lock:
+            OntologyEngine._session_instances.pop(stripped, None)
+    except Exception:
+        pass
+
+
+def _stripped_id_still_active(
+    session_id: str,
+    stripped: str,
+    active_session_ids: Optional[Iterable[str]],
+) -> bool:
+    """True when some other live session still owns this OntologyEngine key."""
+    if active_session_ids is None:
+        manager = SessionManager._instance
+        if manager is None:
+            return False
+        with manager._lock:
+            active_session_ids = list(manager._sessions)
+    for other in active_session_ids:
+        if isinstance(other, str) and other != session_id and other.strip() == stripped:
+            return True
+    return False
 
 
 class SessionManager:
@@ -293,12 +324,14 @@ class SessionManager:
     def drop_session(self, session_id: str) -> bool:
         _validate_session_id(session_id)
         sess: Optional[SessionContext] = None
+        active_ids: List[str] = []
         with self._lock:
             if session_id in self._sessions:
                 sess = self._sessions.pop(session_id)
+                active_ids = list(self._sessions)
         if sess is not None:
             sess.close()
-            _evict_session_aux_stores(session_id)
+            _evict_session_aux_stores(session_id, active_ids)
             return True
         return False
 
@@ -323,9 +356,10 @@ class SessionManager:
             ]
             for sid in expired_ids:
                 expired_sessions.append((sid, self._sessions.pop(sid)))
+            active_ids = list(self._sessions)
         for sid, sess in expired_sessions:
             sess.close()
-            _evict_session_aux_stores(sid)
+            _evict_session_aux_stores(sid, active_ids)
 
     def _start_cleanup_thread(self):
         def _loop():
