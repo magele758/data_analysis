@@ -119,11 +119,12 @@
       label: '回归',
       method: 'POST',
       path: '/api/v1/tools/spss_regression',
-      hint: '线性或逻辑回归。响应不含散点图。',
+      hint: '支持线性 OLS、逻辑回归和岭回归。岭回归标准化自变量，返回训练 R² 和系数，不提供系数 p 值或置信区间。',
       fields: [
         { name: 'dependent_var', label: '因变量', type: 'text', required: true, placeholder: 'sales' },
         { name: 'independent_vars', label: '自变量', type: 'list', required: true, placeholder: 'price, qty' },
-        { name: 'model_type', label: '模型', type: 'select', options: [['ols', '线性 OLS'], ['logistic', '逻辑回归']], defaultValue: 'ols' }
+        { name: 'model_type', label: '模型', type: 'select', options: [['ols', '线性 OLS'], ['logistic', '逻辑回归'], ['ridge', '岭回归 Ridge']], defaultValue: 'ols' },
+        { name: 'alpha', label: 'L2 正则化强度', type: 'number', min: '0', step: 'any', placeholder: '仅岭回归生效，留空自动 RidgeCV' }
       ]
     },
     {
@@ -143,11 +144,11 @@
       label: '异常',
       method: 'POST',
       path: '/api/v1/insights/outliers',
-      hint: 'z 分数、四分位距或孤立森林。',
+      hint: 'z 分数、四分位距、稳健 MAD 或孤立森林；MAD 为 0 时不可评估。',
       fields: [
         { name: 'metric', label: '指标', type: 'text', required: true, placeholder: 'sales' },
         { name: 'dimension_cols', label: '维度列', type: 'list', placeholder: 'region, category' },
-        { name: 'method', label: '方法', type: 'select', options: [['z_score', 'z 分数'], ['iqr', '四分位距'], ['isolation_forest', '孤立森林']], defaultValue: 'z_score' },
+        { name: 'method', label: '方法', type: 'select', options: [['z_score', 'z 分数'], ['iqr', '四分位距'], ['mad', '稳健 MAD'], ['isolation_forest', '孤立森林']], defaultValue: 'z_score' },
         { name: 'threshold', label: '阈值', type: 'number', defaultValue: '3', step: '0.1' },
         { name: 'top_k', label: '样本条数', type: 'number', defaultValue: '10', min: '1', step: '1' }
       ]
@@ -227,12 +228,14 @@
       label: '时序预测',
       method: 'POST',
       path: '/api/v1/tools/timeseries',
-      hint: '至少 10 个时间点。非 ARIMA 时服务端用指数平滑。',
+      hint: '至少 10 个时间点。非 ARIMA 时服务端用指数平滑。阶数默认固定 (1,1,1)。缺口默认补零。',
       fields: [
         { name: 'time_col', label: '时间列', type: 'text', required: true, placeholder: 'month' },
         { name: 'value_col', label: '数值列', type: 'text', required: true, placeholder: 'sales' },
         { name: 'horizon', label: '预测步数', type: 'number', defaultValue: '12', min: '1', step: '1' },
-        { name: 'model_type', label: '模型', type: 'select', options: [['arima', 'ARIMA'], ['holt', '指数平滑']], defaultValue: 'arima' }
+        { name: 'model_type', label: '模型', type: 'select', options: [['arima', 'ARIMA'], ['holt', '指数平滑']], defaultValue: 'arima' },
+        { name: 'order', label: '阶数', type: 'select', options: [['fixed', '固定 (1,1,1)'], ['auto', '自动 AIC 选阶']], defaultValue: 'fixed' },
+        { name: 'gap_policy', label: '缺口', type: 'select', options: [['zero', '补零'], ['interpolate', '线性插值'], ['error', '遇缺口报错']], defaultValue: 'zero' }
       ]
     },
     {
@@ -342,7 +345,8 @@
         { name: 'target_metric', label: '目标指标', type: 'text', placeholder: 'amount' },
         { name: 'category_col', label: '类别列', type: 'text', placeholder: 'region' },
         { name: 'time_col', label: '时间列', type: 'text', placeholder: 'order_date' },
-        { name: 'max_insights', label: '条数上限', type: 'number', defaultValue: '8', min: '1', step: '1' }
+        { name: 'max_insights', label: '条数上限', type: 'number', defaultValue: '8', min: '1', step: '1' },
+        { name: 'outlier_method', label: '异常方法', type: 'select', options: [['z_score', 'z 分数'], ['iqr', '四分位距'], ['mad', '稳健 MAD']], defaultValue: 'z_score' }
       ]
     }
   ];
@@ -1005,6 +1009,28 @@
     });
     resultEl.appendChild(graphBlock);
 
+    var actions = Array.isArray(data.next_actions) ? data.next_actions : [];
+    if (actions.length) {
+      var actionBlock = el('section', 'sec-analyze-block');
+      actionBlock.appendChild(el('h4', 'sec-analyze-block-title', '下一步（契约工具，' + actions.length + '）'));
+      actionBlock.appendChild(el('p', 'sec-analyze-note', '模板里的待填项必须由你确认后替换；完整性水位 time.complete_until 不会被自动填写。'));
+      actions.forEach(function (action) {
+        var card = el('div', 'sec-analyze-block');
+        var tpl = action && action.request_template ? action.request_template : {};
+        var mode = tpl.mode ? '（mode=' + tpl.mode + '）' : '';
+        card.appendChild(el('h4', 'sec-analyze-block-title', String(action && action.tool || '工具') + mode));
+        if (action && action.reason) card.appendChild(el('p', 'sec-analyze-summary', String(action.reason)));
+        var fill = Array.isArray(action && action.caller_must_fill) ? action.caller_must_fill : [];
+        if (fill.length) card.appendChild(el('p', 'sec-analyze-note', '待填项：' + fill.join('、')));
+        var details = el('details', 'result-source');
+        details.appendChild(el('summary', '', '请求模板预览'));
+        details.appendChild(el('pre', 'sec-analyze-pre', JSON.stringify(tpl, null, 2)));
+        card.appendChild(details);
+        actionBlock.appendChild(card);
+      });
+      resultEl.appendChild(actionBlock);
+    }
+
     var notes = el('section', 'sec-analyze-block');
     notes.appendChild(el('h4', 'sec-analyze-block-title', '说明'));
     if (data.ranking_method) notes.appendChild(el('p', 'sec-analyze-summary', '排序方法：' + String(data.ranking_method)));
@@ -1051,6 +1077,13 @@
       band.appendChild(cell);
     });
     if (band.childNodes.length) resultEl.appendChild(band);
+    if (data.statistics && data.statistics.evaluable === false) {
+      var unevaluable = el('div', 'sec-analyze-error');
+      unevaluable.setAttribute('role', 'alert');
+      unevaluable.appendChild(el('div', 'sec-analyze-error-label', '不可评估'));
+      unevaluable.appendChild(el('p', 'sec-analyze-summary', '该方法在当前指标上不可评估（MAD=0 或没有有限数值）。不能把结果解读为检出 0 个异常。'));
+      resultEl.appendChild(unevaluable);
+    }
     if (data.summary_text) {
       var summary = el('section', 'sec-analyze-block result-conclusion');
       summary.appendChild(el('h4', 'sec-analyze-block-title', '分析结论'));

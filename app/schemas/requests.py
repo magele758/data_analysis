@@ -1,4 +1,4 @@
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Literal
 from pydantic import BaseModel, Field
 
 class ConnectDBRequest(BaseModel):
@@ -73,14 +73,18 @@ class RegressionRequest(BaseModel):
     dataset_name: str
     dependent_var: str
     independent_vars: List[str]
-    model_type: str = Field("ols", description="'ols' or 'logistic'")
+    model_type: str = Field("ols", description="'ols', 'logistic', or 'ridge'")
+    alpha: Optional[float] = Field(
+        None, gt=0, allow_inf_nan=False,
+        description="Finite alpha > 0, validated for every model_type (non-finite or <= 0 returns 422). Used as the L2 strength for model_type='ridge'; omit to select via RidgeCV for a non-constant target; if the dependent variable is constant and alpha is omitted, cross-validation is skipped and alpha=null, alpha_selection='not_applicable' is returned. Ignored by ols/logistic.",
+    )
 
 class OutliersRequest(BaseModel):
     session_id: str
     dataset_name: str
     metric: str
     dimension_cols: Optional[List[str]] = None
-    method: str = Field("z_score", description="'z_score', 'iqr', 'isolation_forest'")
+    method: str = Field("z_score", description="'z_score', 'iqr', 'mad' (robust modified z-score), 'isolation_forest'. Every method returns evaluable=false (outlier_count=0, not 'no anomalies') when the column has no non-null rows or only non-finite values (NaN/Inf; dropped values are recorded as non_finite_dropped in evidence.caveats); mad also returns evaluable=false when MAD=0.")
     threshold: float = 3.0
     top_k: int = 10
 
@@ -119,6 +123,14 @@ class TimeSeriesRequest(BaseModel):
     value_col: str
     horizon: int = 12
     model_type: str = "arima"
+    order: Literal["fixed", "auto"] = Field(
+        "fixed",
+        description="'fixed' fits ARIMA(1,1,1). 'auto' picks the lowest finite AIC on a bounded p,d,q grid.",
+    )
+    gap_policy: Literal["zero", "interpolate", "error"] = Field(
+        "zero",
+        description="'zero' fills calendar gaps with 0. 'interpolate' linearly interpolates them. 'error' rejects a series with missing periods.",
+    )
 
 class SQLSandboxRequest(BaseModel):
     session_id: str
@@ -141,6 +153,7 @@ class InsightDiscoverRequest(BaseModel):
     category_col: Optional[str] = None
     time_col: Optional[str] = None
     max_insights: int = 8
+    outlier_method: Literal['z_score', 'iqr', 'mad'] = 'z_score'
 
 class RunExampleRequest(BaseModel):
     session_id: Optional[str] = None

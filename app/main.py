@@ -4,11 +4,13 @@ from app.ontology.interface_type import InterfaceType
 from app.ontology.link_type import LinkType
 from app.ontology.action_type import ActionType, FunctionType
 import logging
+import math
 import os
 import time
 import uuid
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Depends, Request, Query, UploadFile, File, Form
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -28,7 +30,7 @@ from app.schemas.requests import (
     OntologyTraverseRequest, OntologyActionExecRequest, OntologyFunctionEvalRequest,
     OntologyValidateCommitmentRequest, TraceImportRequest,
 )
-from app.schemas.responses import AnalysisResponse, QualitySuiteResponse
+from app.schemas.responses import AnalysisResponse, InsightDiscoverResponse, QualitySuiteResponse
 from app.cluster.session_manager import SessionManager
 from app.connectors.factory import ConnectorFactory, read_source
 from app.connectors.trace_importer import TraceImporter
@@ -38,7 +40,7 @@ from app.operators.correlation import run_correlation_analysis
 from app.operators.olap import run_olap_query, run_pivot_table
 from app.distributed_ops.dist_driver import DistributedDriverAnalysis
 from app.operators.spss.hypothesis import run_spss_hypothesis_test
-from app.operators.spss.regression import run_spss_regression
+from app.operators.spss.regression import ConcurrentScanError, run_spss_regression
 from app.operators.insights.outliers import detect_outliers
 from app.operators.insights.trends import detect_trends
 from app.operators.insights.dominance import detect_dominance
@@ -164,6 +166,25 @@ async def request_context_middleware(request: Request, call_next):
     )
     response.headers["X-Request-ID"] = request_id
     return response
+
+
+def _json_safe(value):
+    """Recursively replace non-finite floats so error payloads stay JSON-compliant."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_handler(request: Request, exc: RequestValidationError):
+    """Standard 422 whose errors never carry inf/nan floats (e.g. `1e999`, `NaN`)."""
+    return JSONResponse(status_code=422, content={"detail": _json_safe(exc.errors())})
 
 
 @app.exception_handler(Exception)
@@ -316,13 +337,19 @@ def api_spss_test(req: HypothesisTestRequest):
 
 @app.post("/api/v1/tools/spss_regression", response_model=AnalysisResponse)
 def api_spss_regression(req: RegressionRequest):
-    res = run_spss_regression(
-        session_id=req.session_id,
-        dataset_name=req.dataset_name,
-        dependent_var=req.dependent_var,
-        independent_vars=req.independent_vars,
-        model_type=req.model_type
-    )
+    try:
+        res = run_spss_regression(
+            session_id=req.session_id,
+            dataset_name=req.dataset_name,
+            dependent_var=req.dependent_var,
+            independent_vars=req.independent_vars,
+            model_type=req.model_type,
+            alpha=req.alpha,
+        )
+    except ConcurrentScanError as exc:
+        raise HTTPException(status_code=503, detail=str(exc), headers={"Retry-After": "1"}) from exc
+    except ValueError as exc:
+        raise _client_error(exc) from exc
     summary = NarrativeBuilder.generate_regression_narrative(res)
     return AnalysisResponse(
         status="success",
@@ -421,7 +448,19 @@ def api_rfm(req: RFMRequest):
 
 @app.post("/api/v1/tools/timeseries", response_model=AnalysisResponse)
 def api_timeseries(req: TimeSeriesRequest):
-    res = run_timeseries_forecast(req.session_id, req.dataset_name, req.time_col, req.value_col, req.horizon, req.model_type)
+    try:
+        res = run_timeseries_forecast(
+            req.session_id,
+            req.dataset_name,
+            req.time_col,
+            req.value_col,
+            req.horizon,
+            req.model_type,
+            order=req.order,
+            gap_policy=req.gap_policy,
+        )
+    except ValueError as exc:
+        raise _client_error(exc) from exc
     chart_spec = ChartSpecBuilder.build_time_series_forecast_chart(
         res.get("historical_preview") or [],
         res.get("forecasts") or [],
@@ -444,9 +483,16 @@ def api_outliers(req: OutliersRequest):
         dimension_cols=req.dimension_cols, method=req.method,
         threshold=req.threshold, top_k=req.top_k,
     )
+    if res.get("evaluable") is False:
+        summary = (
+            f"{req.method} is not evaluable on {req.metric} "
+            "(MAD=0 or no finite values); cannot report outlier count."
+        )
+    else:
+        summary = f"{req.method} found {res['outlier_count']} outliers on {req.metric}."
     return AnalysisResponse(
         status="success", session_id=req.session_id,
-        summary_text=f"{req.method} found {res['outlier_count']} outliers on {req.metric}.",
+        summary_text=summary,
         statistics=res,
         data_preview=res.get("outliers"),
     )
@@ -475,14 +521,18 @@ def api_dominance(req: DominanceRequest):
         data_preview=res.get("top_contributors"),
     )
 
-@app.post("/api/v1/insights/discover")
+@app.post("/api/v1/insights/discover", response_model=InsightDiscoverResponse)
 def api_discover_insights(req: InsightDiscoverRequest):
     """Orchestrate Analysis Actions into structured insights + an Insight Graph + a data story."""
-    return discover_insights(
-        req.session_id, req.dataset_name, intent=req.intent,
-        target_metric=req.target_metric, category_col=req.category_col,
-        time_col=req.time_col, max_insights=req.max_insights,
-    )
+    try:
+        return discover_insights(
+            req.session_id, req.dataset_name, intent=req.intent,
+            target_metric=req.target_metric, category_col=req.category_col,
+            time_col=req.time_col, max_insights=req.max_insights,
+            outlier_method=req.outlier_method,
+        )
+    except ValueError as exc:
+        raise _client_error(exc) from exc
 
 # ----------------- Built-in runnable examples (industry demos) -----------------
 
@@ -1018,10 +1068,10 @@ def api_import_traces(req: TraceImportRequest):
 
 # Reusable business report APIs share the same engine as MCP.
 from app.schemas.requests import BusinessReportRequest, ReportDiscoverRequest
-from app.schemas.responses import BusinessReportResponse
+from app.schemas.responses import BusinessReportResponse, ReportDiscoverResponse
 from app.operators.business_report import discover_report, generate_business_report
 
-@app.post('/api/v1/reports/discover')
+@app.post('/api/v1/reports/discover', response_model=ReportDiscoverResponse)
 def api_report_discover(req: ReportDiscoverRequest):
     try:
         return discover_report(req.session_id, req.dataset_name, req.grain)
