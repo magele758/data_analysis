@@ -1,6 +1,7 @@
 import copy
 import datetime as dt
 import json
+import math
 
 import numpy as np
 import pyarrow as pa
@@ -465,3 +466,89 @@ def test_evidence_v2_marks_anomaly_truncation_when_count_exceeds_top_k():
     assert trunc["returned_samples"] == 10
     assert trunc["total_outliers"] == direct["outlier_count"]
     assert trunc["total_outliers"] > trunc["returned_samples"]
+
+
+def test_mcp_combined_mad_with_category_is_strict_json_on_non_finite_columns():
+    sid = "p1a_combo_nonfinite"
+    for name, value in (("pinf", float("inf")), ("ninf", float("-inf")), ("nan", float("nan"))):
+        _session(sid).register_dataset(name, pa.table({"cat": ["a", "b", "c", "d", "e"], "x": [value] * 5}))
+        raw = detect_automated_insights(sid, name, "x", category_col="cat", outlier_method="mad")
+        payload = json.loads(raw, parse_constant=lambda c: pytest.fail(f"non-strict constant {c}"))
+        out = payload["insights"]["outliers"]
+        assert out["evaluable"] is False and out["outlier_count"] == 0 and out["outliers"] == []
+        assert out["baseline_mean"] is None and out["baseline_median"] is None
+
+
+def test_mad_overflow_safe_median_on_extreme_magnitudes():
+    sid = "p1a_overflow"
+    _session(sid).register_dataset("const_big", pa.table({"x": [1e308] * 4}))
+    res = detect_outliers(sid, "const_big", "x", method="mad")
+    assert res["evaluable"] is False and res["baseline_median"] == 1e308 and res["baseline_mad"] == 0.0
+    _assert_json_safe(res)
+
+    normal = [-9e307 + i * 1e305 for i in range(10)]
+    _session(sid).register_dataset("both_ends", pa.table({"x": normal + [-1.7e308, 1.7e308]}))
+    res = detect_outliers(sid, "both_ends", "x", method="mad")
+    assert res["evaluable"] is True
+    assert {-1.7e308, 1.7e308} <= {item["value"] for item in res["outliers"]}
+    _assert_json_safe(res)
+    json.loads(detect_automated_insights(sid, "both_ends", "x", outlier_method="mad"),
+               parse_constant=lambda c: pytest.fail(c))
+
+    _session(sid).register_dataset("five", pa.table({"x": [-1.7e308, -1e308, -9e307, -8e307, 1.7e308]}))
+    res = detect_outliers(sid, "five", "x", method="mad", threshold=1.0)
+    assert 1.7e308 in {item["value"] for item in res["outliers"]}
+    _assert_json_safe(res)
+
+
+def test_every_method_drops_non_finite_without_error():
+    sid = "p1a_nonfinite_all"
+    for name, value in (("pinf", float("inf")), ("ninf", float("-inf")), ("nan", float("nan"))):
+        _session(sid).register_dataset(name, pa.table({"x": [value] * 6}))
+        for method in ("z_score", "iqr", "mad", "isolation_forest"):
+            res = detect_outliers(sid, name, "x", method=method)
+            assert res["evaluable"] is False
+            assert res["outlier_count"] == 0 and res["outlier_sample_size"] == 0 and res["outliers"] == []
+            assert res["baseline_mean"] is None and res["baseline_std"] is None
+            assert any("non_finite_dropped" in c for c in res["evidence"]["caveats"])
+            _assert_json_safe(res)
+
+    vals = np.random.default_rng(5).normal(10, 1, 50).round(3).tolist() + [500.0]
+    _session(sid).register_dataset("mixed", pa.table({"x": vals + [float("inf")] * 3}))
+    for method in ("z_score", "iqr", "mad", "isolation_forest"):
+        res = detect_outliers(sid, "mixed", "x", method=method)
+        assert all(math.isfinite(item["value"]) for item in res["outliers"])
+        assert 500.0 in {item["value"] for item in res["outliers"]} or method == "isolation_forest"
+        _assert_json_safe(res)
+        json.loads(detect_automated_insights(sid, "mixed", "x", outlier_method=method),
+                   parse_constant=lambda c: pytest.fail(c))
+
+
+def test_evidence_v2_truncation_flags_dominance_beyond_top_k():
+    sid = "p1a_dom_trunc"
+    cats = [f"c{i:02d}" for i in range(12)]
+    amounts = [10000.0 * 0.5 ** i for i in range(12)]
+    _session(sid).register_dataset("dom", pa.table({"cat": cats * 3, "amount": amounts * 3}))
+    rep = discover_insights(sid, "dom", intent="集中度", target_metric="amount")
+    doms = [item for item in rep["insights"] if item["type"] == "dominance"]
+    assert doms
+    trunc = doms[0]["evidence_v2"]["truncation"]
+    assert trunc["truncated"] is True
+    assert trunc["total_categories"] > trunc["returned_samples"]
+
+
+def test_discover_report_describes_all_2501_columns():
+    sid = "p1a_wide_2501"
+    n = 12
+    columns = {f"flag_{i:04d}": [i % 2 == 0] * n for i in range(2500)}
+    columns["latency"] = [float(i) + 0.25 for i in range(n)]
+    _session(sid).register_dataset("wide2501", pa.table(columns))
+    rep = discover_report(sid, "wide2501")
+    assert "latency" in [c["column"] for c in rep["metric_candidates"]]
+    assert rep["suggestions"]["metric"] == "latency"
+
+
+def test_analyze_js_has_not_evaluable_branch():
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "app/web/static/sections/analyze.js").read_text(encoding="utf-8")
+    assert "evaluable === false" in src and "不可评估" in src

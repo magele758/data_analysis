@@ -30,7 +30,13 @@ def _schema(session_id, table):
         raise ValueError('数据表不存在或会话已失效，请重新导入')
     safe = quote(table)
     try:
-        schema = _query(session_id, f'DESCRIBE {safe}')
+        sess = SessionManager().get_session(session_id)
+        if not sess:
+            raise ValueError('session not found')
+        # Direct connection: run_duckdb_sql would cap DESCRIBE rows at 2500 columns.
+        cur = sess.get_duckdb_conn().execute(f'DESCRIBE {safe}')
+        names = [d[0] for d in cur.description]
+        schema = [dict(zip(names, row)) for row in cur.fetchall()]
     except Exception as exc:
         raise ValueError('数据表不存在或会话已失效，请重新导入') from exc
     if any(r['column_name'] in ('__date','__metric') for r in schema):

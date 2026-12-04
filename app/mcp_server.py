@@ -1,6 +1,7 @@
 import os
 from app.ontology.ontology_engine import get_ontology_engine
 import json
+import math
 from typing import List, Optional, Dict, Any
 from fastmcp import FastMCP
 from app.cluster.session_manager import SessionManager
@@ -213,6 +214,16 @@ def spss_regression_analysis(
         "model_report": res
     }, ensure_ascii=False)
 
+def _sanitize_json(obj):
+    """Recursively replace NaN/Inf floats with None so the payload is strict JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
 @mcp.tool(name="detect_automated_insights", description="Detect anomaly outliers, temporal change points, and Gini dominance patterns. outlier_method is z_score (default), iqr, mad (robust modified z-score; returns evaluable=false when MAD=0, i.e. not evaluable, never a silent zero), or isolation_forest. group_col is passed only to the trend action. top_k limits outliers and dominance.")
 def detect_automated_insights(
     session_id: str,
@@ -244,7 +255,7 @@ def detect_automated_insights(
             session_id, dataset_name, time_col, metric, group_col=group_col
         )
 
-    return json.dumps({"status": "success", "insights": insights}, ensure_ascii=False, allow_nan=False)
+    return json.dumps(_sanitize_json({"status": "success", "insights": insights}), ensure_ascii=False, allow_nan=False)
 
 @mcp.tool(name="memory_olap_aggregation", description="Fast multi-dimensional OLAP aggregation (Rollup/Cube/Slice&Dice) in memory.")
 def memory_olap_aggregation(
