@@ -71,37 +71,114 @@ _VIEW_HEADER_RE = re.compile(
 )
 
 
-# Single-quoted / dollar-quoted strings and comments are blanked; double-quoted identifiers are kept.
-_SQL_LEX_RE = re.compile(
-    r"'(?:''|[^'])*'"
-    r"|\$((?:[A-Za-z_][A-Za-z0-9_]*)?)\$[\s\S]*?\$\1\$"
-    r"|--[^\n]*"
-    r"|/\*[\s\S]*?\*/"
-    r'|"(?:""|[^"])*"'
+_TOKEN_RE = re.compile(
+    r"(?P<ws>\s+|--[^\n]*|/\*[\s\S]*?\*/)"
+    r"|(?P<lit>'(?:''|[^'])*'|\$(?P<tag>(?:[A-Za-z_][A-Za-z0-9_]*)?)\$[\s\S]*?\$(?P=tag)\$)"
+    r'|(?P<ident>"(?:""|[^"])*")'
+    r"|(?P<word>[A-Za-z_][A-Za-z0-9_$]*)"
+    r"|(?P<punct>[\s\S])"
 )
-_AS_ALIAS_RE = re.compile(r'(?<![a-z0-9_$])as\s+(?:"(?:""|[^"])*"|[a-z_][a-z0-9_$]*)')
+
+
+def _tokenize_sql(sql):
+    """Single linear pass into atomic (kind, value) tokens: whitespace/comments dropped, string
+    literals -> ('lit', ''), "quoted idents" -> one ('ident', unescaped-lowered) token, bare words
+    -> ('word', lowered), everything else -> ('punct', char). Quoted contents are never re-scanned."""
+    tokens, pos, n = [], 0, len(sql)
+    while pos < n:
+        m = _TOKEN_RE.match(sql, pos)
+        if m is None:
+            break
+        pos = m.end()
+        if m.group('ws') is not None:
+            continue
+        if m.group('lit') is not None:
+            tokens.append(('lit', ''))
+        elif m.group('ident') is not None:
+            tokens.append(('ident', _ascii_lower(m.group('ident')[1:-1].replace('""', '"'))))
+        elif m.group('word') is not None:
+            tokens.append(('word', _ascii_lower(m.group('word'))))
+        else:
+            tokens.append(('punct', m.group('punct')))
+    return tokens
+
+
+def _match_temp_rel(tokens, i, target):
+    """True when tokens[i:] begins a relation reference that resolves to the temp object `target`:
+    `t`, `main.t`, `temp.t`, `temp.main.t` (optionally after LATERAL/ONLY). Other catalogs
+    (`memory.main.t`, `analytics.t`) and table-function calls are not temp refs."""
+    n = len(tokens)
+    while i < n and tokens[i] in (('word', 'lateral'), ('word', 'only')):
+        i += 1
+    parts = []
+    while i < n and tokens[i][0] in ('word', 'ident'):
+        parts.append(tokens[i][1])
+        i += 1
+        if i + 1 < n and tokens[i] == ('punct', '.') and tokens[i + 1][0] in ('word', 'ident'):
+            i += 1
+            continue
+        break
+    if not parts or len(parts) > 3 or (i < n and tokens[i] == ('punct', '(')):
+        return False
+    if len(parts) == 1:
+        return parts[0] == target
+    if len(parts) == 2:
+        return parts[0] in ('main', 'temp') and parts[1] == target
+    return parts[0] == 'temp' and parts[1] == 'main' and parts[2] == target
+
+
+_FROM_RESET_KW = frozenset((
+    'where', 'group', 'having', 'order', 'limit', 'offset', 'qualify', 'window', 'union',
+    'intersect', 'except', 'select', 'values', 'set', 'fetch', 'returning'))
+_SUBQUERY_KW = frozenset(('select', 'with', 'values', 'from', 'table'))
+_FROM_ITEM_PREV_KW = frozenset(('from', 'join', 'lateral', 'only'))
 
 
 def _view_body_refs_unqualified(vsql, nm):
-    """True when a view's SELECT body mentions `nm` as a standalone SQL identifier (word-boundary
-    or exact double-quoted token), ignoring string literals, comments, `AS <alias>` and explicit
-    `memory.main.<nm>` persistent-catalog refs."""
+    """True when a view body reads `nm` as a relation (FROM/JOIN/comma-join/TABLE/PIVOT position)
+    that resolves to the temp object: bare, `main.`/`temp.`/`temp.main.` qualified. String literals,
+    comments, column names, aliases, quoted-identifier internals and `memory.main.<nm>` refs never match."""
     m = _VIEW_HEADER_RE.match(vsql)
-    body = vsql[m.end():] if m else vsql
-    body = _SQL_LEX_RE.sub(lambda mt: mt.group(0) if mt.group(0).startswith('"') else ' ', body)
-    body = _ascii_lower(body)
-    dq = nm.replace('"', '""')
-    qual_pat = (
-        r'(?:"memory"|(?<![a-z0-9_$])memory)\s*\.\s*'
-        r'(?:"main"|(?<![a-z0-9_$])main)\s*\.\s*'
-        r'(?:"' + re.escape(dq) + r'"|(?<![a-z0-9_$])' + re.escape(nm) + r'(?![a-z0-9_$]))'
-    )
-    stripped = _AS_ALIAS_RE.sub(' ', re.sub(qual_pat, ' ', body))
-    ident_pat = (
-        r'(?<!")"' + re.escape(dq) + r'"(?!")'
-        r'|(?<![a-z0-9_$"])' + re.escape(nm) + r'(?![a-z0-9_$"])'
-    )
-    return bool(re.search(ident_pat, stripped))
+    tokens = _tokenize_sql(vsql[m.end():] if m else vsql)
+    target = _ascii_lower(nm)
+    from_stack = [False]
+    n = len(tokens)
+    for i, (kind, val) in enumerate(tokens):
+        if kind == 'punct':
+            top = from_stack[-1]
+            if val == '(':
+                prev = tokens[i - 1] if i else ('', '')
+                nxt = tokens[i + 1] if i + 1 < n else ('', '')
+                if prev[0] == 'word' and prev[1] in ('extract', 'trim', 'substring', 'overlay'):
+                    from_stack.append('func')
+                elif top is True and not (nxt[0] == 'word' and nxt[1] in _SUBQUERY_KW) and (
+                        prev == ('punct', ',') or prev == ('punct', '(')
+                        or (prev[0] == 'word' and prev[1] in _FROM_ITEM_PREV_KW)):
+                    if _match_temp_rel(tokens, i + 1, target):
+                        return True
+                    from_stack.append(True)
+                else:
+                    from_stack.append(False)
+            elif val == ')':
+                if len(from_stack) > 1:
+                    from_stack.pop()
+            elif val == ',' and top is True:
+                if _match_temp_rel(tokens, i + 1, target):
+                    return True
+        elif kind == 'word':
+            top = from_stack[-1]
+            if val == 'from' and top != 'func':
+                if i and tokens[i - 1] == ('word', 'distinct'):
+                    continue
+                from_stack[-1] = True
+                if _match_temp_rel(tokens, i + 1, target):
+                    return True
+            elif val in ('join', 'table', 'pivot', 'unpivot'):
+                if _match_temp_rel(tokens, i + 1, target):
+                    return True
+            elif val in _FROM_RESET_KW and top != 'func':
+                from_stack[-1] = False
+    return False
 
 
 def _replay_views_mixed(sb, temp_items, persistent_items, shadowed_names=()):

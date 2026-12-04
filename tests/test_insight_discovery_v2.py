@@ -1238,3 +1238,59 @@ def test_view_ref_ignores_string_literals_comments_and_aliases_but_keeps_real_de
         assert r.status_code == 200, r.text
         assert r.json()["periods"]["current_start"] == "2024-02-01"
     assert _ext_access(con) is True
+
+
+def test_view_ref_quoted_table_name_containing_as_is_atomic_token():
+    from app.operators.business_report import _view_body_refs_unqualified as refs
+
+    def body(frm):
+        return f"CREATE VIEW forward_view AS SELECT amount, order_date FROM {frm}"
+
+    assert refs(body('"as sales"'), "as sales")
+    assert refs(body('main."as sales"'), "as sales")
+    assert refs(body('"temp".main."as sales"'), "as sales")
+    assert not refs(body('memory.main."as sales"'), "as sales")
+    assert not refs(body('analytics."as sales"'), "as sales")
+    assert not refs('CREATE VIEW d AS SELECT "net sales amount" AS amount, "sales" AS raw_sales, order_date FROM src', "sales")
+    assert not refs("CREATE VIEW d AS SELECT 'v' AS label, 'a''v''b' AS esc, $$v$$, /* v */ amount AS v FROM t -- v", "v")
+    assert refs("CREATE VIEW d AS SELECT * FROM base, v", "v")
+    assert refs("CREATE VIEW d AS SELECT * FROM a JOIN b ON a.id = b.id, v", "v")
+    assert refs('CREATE VIEW d AS SELECT * FROM a INNER JOIN "temp".main.v ON a.id = v.id', "v")
+    assert refs('CREATE VIEW d AS SELECT * FROM (v JOIN b ON v.id = b.id)', "v")
+    assert refs('CREATE VIEW d AS SELECT * FROM t WHERE id IN (SELECT id FROM "as sales")', "as sales")
+    assert refs('CREATE VIEW d AS SELECT my FROM "my""view"', 'my"view')
+    assert not refs("CREATE VIEW d AS SELECT EXTRACT(YEAR FROM v) AS y, TRIM('x' FROM v) AS t FROM base", "v")
+    assert not refs("CREATE VIEW d AS SELECT * FROM v(1)", "v")
+
+    sid = "p1a_quoted_as_table"
+    con = _session(sid).get_duckdb_conn()
+    con.execute('CREATE TABLE "as sales" (old_amount DOUBLE, order_date DATE)')
+    con.execute("INSERT INTO \"as sales\" SELECT i::DOUBLE, DATE '2024-01-01' FROM range(1, 13) t(i)")
+    _dated_base(con, "provider", "2024-02-01")
+    con.execute('CREATE TEMP VIEW "as sales" AS SELECT amount, order_date FROM provider')
+    con.execute('CREATE VIEW forward_view AS SELECT amount, order_date FROM "as sales"')
+    resp = _discover(sid, "forward_view")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["periods"]["current_start"] == "2024-02-01"
+    assert _ext_access(con) is True
+
+
+def test_quoted_multiword_column_and_same_name_column_do_not_trigger_mutual_wait():
+    from app.operators.business_report import _view_body_refs_unqualified as refs
+
+    sid = "p1a_quoted_cols"
+    con = _session(sid).get_duckdb_conn()
+    _dated_base(con, "sales", "2024-01-01")
+    con.execute(
+        'CREATE TABLE src_detail ("net sales amount" DOUBLE, "sales" DOUBLE, order_date DATE)')
+    con.execute("INSERT INTO src_detail SELECT i::DOUBLE, i::DOUBLE, DATE '2024-02-01' FROM range(1, 13) t(i)")
+    vsql = ('CREATE VIEW detail_view AS SELECT "net sales amount" AS amount, "sales" AS raw_sales, '
+            'order_date FROM src_detail')
+    con.execute(vsql)
+    con.execute("CREATE TEMP VIEW sales AS SELECT amount, order_date FROM detail_view")
+    assert refs(vsql, "sales") is False
+    for name in ("detail_view", "sales"):
+        resp = _discover(sid, name)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["periods"]["current_start"] == "2024-02-01"
+    assert _ext_access(con) is True
