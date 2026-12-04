@@ -652,7 +652,15 @@ def test_aux_state_created_during_paused_close_is_not_evicted(path, victim, succ
         assert not worker.is_alive() and not errors
 
         assert manager.get_session(successor) is new_ctx
-        _assert_exact_intact(successor, "new_live", state)
+        if victim == successor:
+            # Same id re-created: aux stores are keyed by id, so the live session
+            # keeps the shared entries intact (nothing of the successor is lost).
+            assert MetaRegistry._session_instances[successor] is state["catalog"]
+            assert state["catalog"].get_table("new_live") is not None
+            assert "new_live" in [s.operator for s in state["trail"].list_steps()]
+            assert AnalysisTrailLedger._session_instances[successor] is state["trail"]
+        else:
+            _assert_exact_intact(successor, "new_live", state)
         assert OntologyEngine._session_instances.get("sales") is engine
         live = engine.get_object_type("NewLiveSale")
         assert live is not None and live.description == "NewLiveSale"
@@ -663,3 +671,109 @@ def test_aux_state_created_during_paused_close_is_not_evicted(path, victim, succ
         release.set()
         manager.drop_session(victim)
         manager.drop_session(successor)
+
+
+@pytest.mark.parametrize("path", ["drop", "ttl"])
+@pytest.mark.parametrize("victim,successor", [(" sales ", "sales"), ("sales", "sales")])
+def test_reclaim_waiting_on_ontology_lock_does_not_block_other_sessions(path, victim, successor):
+    import threading
+
+    from app.catalog.lineage_tracker import _lineage_session_instances
+    from app.catalog.semantic_store import SemanticMetricStore
+    from app.ontology.ontology_engine import OntologyEngine
+    from app.transform.pipeline_dag import PipelineDAG
+
+    manager = SessionManager()
+    other_c, other_d = "unrelated-c", "unrelated-d"
+    global_engine = OntologyEngine._session_instances.get("_global")
+    holding, release_lock = threading.Event(), threading.Event()
+    errors = []
+    holder = worker = None
+    try:
+        victim_ctx = manager.get_or_create_session(victim)
+        ctx_c = manager.get_or_create_session(other_c)
+        _fill_exact_aux(victim, "old_victim")
+        engine = _register_kept_ontology(victim, "OldSale")
+
+        def hold_ontology_lock():  # simulates another session's slow ontology query
+            with OntologyEngine._lock:
+                holding.set()
+                release_lock.wait(timeout=10)
+
+        holder = threading.Thread(target=hold_ontology_lock)
+        holder.start()
+        assert holding.wait(timeout=10)
+
+        def reclaim():
+            try:
+                if path == "drop":
+                    assert manager.drop_session(victim) is True
+                else:
+                    victim_ctx.last_accessed_at = time.time() - (settings.SESSION_TTL_SECONDS + 30)
+                    manager._cleanup_expired_sessions()
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        worker = threading.Thread(target=reclaim)
+        worker.start()
+
+        def exact_stores():
+            return (
+                MetaRegistry._session_instances, AnalysisTrailLedger._session_instances,
+                ContextStudio._session_instances, _lineage_session_instances,
+                SemanticMetricStore._session_instances, PipelineDAG._session_instances,
+            )
+
+        # Reclaimer finished exact-key cleanup and is now parked on OntologyEngine._lock.
+        deadline = time.time() + 10
+        while time.time() < deadline and any(victim in m for m in exact_stores()):
+            time.sleep(0.01)
+        assert not any(victim in m for m in exact_stores())
+        time.sleep(0.1)
+        assert worker.is_alive(), "reclaimer should be waiting on OntologyEngine._lock"
+
+        results = {}
+
+        def probe():
+            try:
+                t0 = time.perf_counter()
+                results["c"] = manager.get_session(other_c)
+                results["d"] = manager.get_or_create_session(other_d)
+                results["successor"] = manager.get_or_create_session(successor)
+                results["elapsed"] = time.perf_counter() - t0
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        prober = threading.Thread(target=probe)
+        prober.start()
+        prober.join(timeout=1)
+        assert not prober.is_alive(), "SessionManager blocked behind aux-store lock"
+        assert not errors
+        assert results["c"] is ctx_c
+        assert results["d"].session_id == other_d
+        assert results["elapsed"] < 1
+        assert worker.is_alive()
+        new_ctx = results["successor"]
+        assert new_ctx is not victim_ctx
+        state = _fill_exact_aux(successor, "new_live")
+
+        release_lock.set()
+        holder.join(timeout=10)
+        worker.join(timeout=10)
+        assert not worker.is_alive() and not errors
+
+        assert manager.get_session(successor) is new_ctx
+        _assert_exact_intact(successor, "new_live", state)
+        assert OntologyEngine._session_instances.get("sales") is engine
+        kept = engine.get_object_type("OldSale")
+        assert kept is not None and kept.description == "OldSale"
+        assert OntologyEngine._session_instances.get("_global") is global_engine
+        if victim != successor:
+            _assert_exact_gone(victim)
+    finally:
+        release_lock.set()
+        for t in (holder, worker):
+            if t is not None:
+                t.join(timeout=10)
+        for sid in (victim, successor, other_c, other_d):
+            manager.drop_session(sid)

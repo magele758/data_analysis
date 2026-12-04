@@ -206,6 +206,8 @@ def _redact_source(source_info: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 def _evict_session_aux_stores(
     session_id: str,
     active_session_ids: Optional[Iterable[str]] = None,
+    *,
+    manager: Optional["SessionManager"] = None,
 ) -> None:
     """Release per-session metadata/trail/DAG/ontology singletons when a session closes.
 
@@ -214,11 +216,16 @@ def _evict_session_aux_stores(
     still-live ``"sales"`` entries. OntologyEngine stores ``session_id.strip()``;
     that shared entry is removed only when no other live session strips to the
     same id. ``_global`` is never removed.
-    ``active_session_ids`` is the set of sessions still registered after this id
-    has already been dropped. When omitted, the live SessionManager map is read.
+    Lock order is ``aux_lock -> SessionManager._lock``: callers must NOT hold
+    ``SessionManager._lock``. Each store's lock is taken first, then liveness is
+    re-checked under the leaf ``SessionManager._lock`` (nanosecond dict reads), so
+    a successor session created while we waited is never evicted and slow aux
+    locks never block unrelated sessions. When no manager is available,
+    ``active_session_ids`` (if given) is used for the liveness check.
     """
     if not isinstance(session_id, str) or not session_id or session_id == "_global":
         return
+    mgr = manager if manager is not None else SessionManager._instance
     exact_cleanups = []
     try:
         from app.copilot.analysis_trail import AnalysisTrailLedger
@@ -253,39 +260,47 @@ def _evict_session_aux_stores(
     for lock, mapping in exact_cleanups:
         try:
             with lock:
-                mapping.pop(session_id, None)
+                if not _id_still_live(mgr, session_id, active_session_ids):
+                    mapping.pop(session_id, None)
         except Exception:
             pass
 
     stripped = session_id.strip()
     if not stripped or stripped == "_global":
         return
-    if _stripped_id_still_active(session_id, stripped, active_session_ids):
-        return
     try:
         from app.ontology.ontology_engine import OntologyEngine
         with OntologyEngine._lock:
-            OntologyEngine._session_instances.pop(stripped, None)
+            if not _stripped_key_still_live(mgr, stripped, active_session_ids):
+                OntologyEngine._session_instances.pop(stripped, None)
     except Exception:
         pass
 
 
-def _stripped_id_still_active(
+def _id_still_live(
+    mgr: Optional["SessionManager"],
     session_id: str,
+    active_session_ids: Optional[Iterable[str]],
+) -> bool:
+    """Leaf-lock liveness check; caller holds an aux lock, never SessionManager._lock."""
+    if mgr is not None:
+        with mgr._lock:
+            return session_id in mgr._sessions
+    return active_session_ids is not None and session_id in set(active_session_ids)
+
+
+def _stripped_key_still_live(
+    mgr: Optional["SessionManager"],
     stripped: str,
     active_session_ids: Optional[Iterable[str]],
 ) -> bool:
-    """True when some other live session still owns this OntologyEngine key."""
-    if active_session_ids is None:
-        manager = SessionManager._instance
-        if manager is None:
-            return False
-        with manager._lock:
-            active_session_ids = list(manager._sessions)
-    for other in active_session_ids:
-        if isinstance(other, str) and other != session_id and other.strip() == stripped:
-            return True
-    return False
+    """True when any live session (including a re-created same id) strips to ``stripped``."""
+    if mgr is not None:
+        with mgr._lock:
+            ids = list(mgr._sessions)
+    else:
+        ids = list(active_session_ids or ())
+    return any(isinstance(other, str) and other.strip() == stripped for other in ids)
 
 
 class SessionManager:
@@ -323,18 +338,17 @@ class SessionManager:
 
     def drop_session(self, session_id: str) -> bool:
         _validate_session_id(session_id)
-        sess: Optional[SessionContext] = None
         with self._lock:
-            if session_id in self._sessions:
-                sess = self._sessions.pop(session_id)
-                # Aux-store eviction must be atomic with the removal above: the aux
-                # stores' locks are leaf locks (pure dict ops, never re-enter
-                # SessionManager), and passing the live id list avoids re-locking.
-                _evict_session_aux_stores(session_id, list(self._sessions))
-        if sess is not None:
+            sess = self._sessions.pop(session_id, None)
+        if sess is None:
+            return False
+        # SessionManager._lock is a pure leaf lock: released before close() and
+        # before waiting on any aux-store lock (order: aux_lock -> _lock).
+        try:
             sess.close()
-            return True
-        return False
+        finally:
+            _evict_session_aux_stores(session_id, manager=self)
+        return True
 
     def list_sessions(self) -> List[Dict[str, Any]]:
         with self._lock:
@@ -349,20 +363,17 @@ class SessionManager:
             ]
 
     def _cleanup_expired_sessions(self):
-        expired_sessions: List[tuple[str, SessionContext]] = []
         with self._lock:
             expired_ids = [
                 sid for sid, sess in self._sessions.items()
                 if sess.is_expired(settings.SESSION_TTL_SECONDS)
             ]
-            for sid in expired_ids:
-                expired_sessions.append((sid, self._sessions.pop(sid)))
-            active_ids = list(self._sessions)
-            # Evict while still holding the lock (see drop_session); close() may block.
-            for sid, _ in expired_sessions:
-                _evict_session_aux_stores(sid, active_ids)
-        for _, sess in expired_sessions:
-            sess.close()
+            expired_sessions = [(sid, self._sessions.pop(sid)) for sid in expired_ids]
+        for sid, sess in expired_sessions:
+            try:
+                sess.close()
+            finally:
+                _evict_session_aux_stores(sid, manager=self)
 
     def _start_cleanup_thread(self):
         def _loop():
