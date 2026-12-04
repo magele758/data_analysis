@@ -20,7 +20,12 @@ from typing import Optional
 
 from app.config import settings
 from app.logging_setup import configure_logging, set_request_id, get_request_id
-from app.security import APIKeyPrefixMiddleware, require_api_key, validate_auth_config
+from app.security import (
+    APIKeyPrefixMiddleware,
+    require_api_key,
+    validate_auth_config,
+    validate_mcp_mount_auth,
+)
 from app.schemas.requests import (
     ConnectDBRequest, EDARequest, CorrelationRequest, OLAPRequest, PivotRequest,
     DriverAnalysisRequest, HypothesisTestRequest, RegressionRequest,
@@ -1309,15 +1314,20 @@ def mount_mcp_on_app(target_app: FastAPI, mount_path: Optional[str] = None) -> N
 
     @asynccontextmanager
     async def combined_lifespan(lifespan_app: FastAPI):
+        validate_mcp_mount_auth()
         async with AsyncExitStack() as stack:
             state = await stack.enter_async_context(parent_lifespan(lifespan_app))
             await stack.enter_async_context(mcp_asgi.lifespan(lifespan_app))
             yield state
 
-    target_app.add_middleware(APIKeyPrefixMiddleware, path_prefix=path)
+    # Defense in depth: the outer middleware guards the prefix, and the endpoint
+    # itself is wrapped so anything the router dispatches to MCP is authenticated
+    # even if route matching and the prefix check disagree (e.g. "/mcp%0A").
+    guarded_mcp = APIKeyPrefixMiddleware(mcp_asgi, path_prefix="/", require_keys=True)
+    target_app.add_middleware(APIKeyPrefixMiddleware, path_prefix=path, require_keys=True)
     # An exact ASGI route serves POST at the configured URL without a redirect
     # and lets the rest of the FastAPI router keep handling unrelated paths.
-    target_app.router.routes.append(Route(path, mcp_asgi, name="mcp", include_in_schema=False))
+    target_app.router.routes.append(Route(path, guarded_mcp, name="mcp", include_in_schema=False))
     target_app.router.lifespan_context = combined_lifespan
 
 

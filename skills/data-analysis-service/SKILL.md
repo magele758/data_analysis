@@ -15,6 +15,9 @@ FastAPI. Mounting is off by default. Connect a Streamable HTTP client to
 `http://localhost:8000/mcp` using the same `X-API-Key` as REST. Reuse the
 REST `session_id` in MCP tools on the same worker. Both share the default
 4096 MB per-session budget and 1800-second idle TTL. Sessions are worker-local.
+The in-process mount reuses port 8000, **does not listen on or occupy port 8001**,
+and requires `DATA_AGENT_API_KEYS` (empty keys refuse startup even when
+`REQUIRE_AUTH=false`).
 
 For a standalone Streamable HTTP listener, set
 `DATA_AGENT_MCP_TRANSPORT=streamable-http` and choose an available port with

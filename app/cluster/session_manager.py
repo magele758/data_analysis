@@ -207,6 +207,11 @@ def _evict_session_aux_stores(session_id: str) -> None:
     """Release per-session metadata/trail/DAG/ontology singletons when a session closes."""
     if not session_id or session_id == "_global":
         return
+    # Some stores (OntologyEngine) key on session_id.strip(); clear both forms.
+    stripped = session_id.strip()
+    keys = {session_id}
+    if stripped and stripped != "_global":
+        keys.add(stripped)
     cleanups = []
     try:
         from app.copilot.analysis_trail import AnalysisTrailLedger
@@ -246,7 +251,8 @@ def _evict_session_aux_stores(session_id: str) -> None:
     for lock, mapping in cleanups:
         try:
             with lock:
-                mapping.pop(session_id, None)
+                for key in keys:
+                    mapping.pop(key, None)
         except Exception:
             pass
 

@@ -5,7 +5,7 @@ Catalog / metrics / DAG / lineage are scoped per `session_id` (isolated across s
 Use `tools/list` to discover the schemas exposed by the running server.
 
 FastAPI mounts Streamable HTTP on port 8000 when `DATA_AGENT_MCP_MOUNT_ENABLED=true`
-and uses `DATA_AGENT_MCP_MOUNT_PATH=/mcp` by default. The mount is off by default.
+and uses `DATA_AGENT_MCP_MOUNT_PATH=/mcp` by default. The mount is off by default. It reuses port 8000 and **does not listen on or occupy port 8001** (safe on hosts where 8001 is taken). `DATA_AGENT_API_KEYS` is mandatory for the mount: empty keys refuse startup even when `REQUIRE_AUTH=false`.
 Send the REST `X-API-Key` and reuse the same `session_id` on the same worker.
 The default per-session budget is 4096 MB and the idle TTL is 1800 seconds.
 Workers have independent sessions. For independent MCP HTTP or SSE listeners,

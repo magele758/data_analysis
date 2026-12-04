@@ -12,7 +12,7 @@
 | CPU/内存 | 内存密集（DuckDB 全内存 + Arrow）。建议起步 **2 vCPU / 4–8 GiB**，按数据规模上调；`DATA_AGENT_DUCKDB_MEMORY_LIMIT` 控制单实例内存上限 |
 | 持久化 | 默认无需持久卷（会话内存态、TTL 回收）。如需保留全局 Catalog/上传文件，可挂载卷到 `/app/data` |
 | 依赖服务 | 无强制外部依赖（不需要 Ray/Postgres 才能启动）；Reverse ETL / trace 导入按需连外部库 |
-| MCP | 同进程 Streamable HTTP 挂载默认关闭。独立入口 `python -m app.mcp_server` 默认使用 **stdio** |
+| MCP | 同进程 Streamable HTTP 挂载默认关闭。独立入口 `python -m app.mcp_server` 默认使用 **stdio**。同进程挂载只复用 8000 端口的 `/mcp`，**不监听也不占用 8001 端口**，且必须配置 `DATA_AGENT_API_KEYS`（`REQUIRE_AUTH=false` 也不允许空 Key 挂载） |
 
 ### 关键环境变量（前缀 `DATA_AGENT_`）
 

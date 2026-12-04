@@ -6,6 +6,7 @@ Policy when no keys are configured:
 Never silently open, never crash without an explanation.
 """
 
+import ipaddress
 import logging
 import secrets
 from typing import List, Optional
@@ -69,7 +70,27 @@ _matches_any = matches_any_api_key
 
 
 def is_loopback_host(host: str) -> bool:
-    return host.strip().lower() in {"127.0.0.1", "localhost", "::1", "[::1]"}
+    cleaned = host.strip().lower()
+    if cleaned == "localhost":
+        return True
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_mcp_mount_auth(keys: Optional[List[str]] = None) -> None:
+    """In-process MCP exposes SQL execution: refuse to mount it without keys,
+    regardless of REQUIRE_AUTH."""
+    keys = settings.api_key_list if keys is None else keys
+    if not keys:
+        raise AuthConfigError(
+            "No API keys configured: refusing to mount MCP in-process. Set "
+            "DATA_AGENT_API_KEYS (required even when REQUIRE_AUTH=false) or "
+            "disable DATA_AGENT_MCP_MOUNT_ENABLED."
+        )
 
 
 def validate_mcp_network_auth(host: str, keys: Optional[List[str]] = None) -> None:
@@ -82,24 +103,47 @@ def validate_mcp_network_auth(host: str, keys: Optional[List[str]] = None) -> No
 
 
 class APIKeyPrefixMiddleware:
-    """Check MCP credentials before forwarding the original ASGI stream."""
+    """Check MCP credentials before forwarding the original ASGI stream.
 
-    def __init__(self, app: ASGIApp, path_prefix: str = "/mcp") -> None:
+    With ``path_prefix="/"`` every request reaching the wrapped app is guarded,
+    so route-regex quirks (``/mcp\\n``) can never skip authentication.
+    ``require_keys=True`` never forwards when no key is configured.
+    """
+
+    def __init__(self, app: ASGIApp, path_prefix: str = "/mcp", require_keys: bool = False) -> None:
         self.app = app
         self.prefix = ("/" + path_prefix.strip().lstrip("/")).rstrip("/")
+        self.require_keys = require_keys
+
+    def _is_protected(self, path: str) -> bool:
+        if not self.prefix:
+            return True
+        # Drop control characters so "/mcp\n" or "/mcp/\r" cannot dodge the prefix check.
+        cleaned = "".join(ch for ch in path if ch.isprintable() and not ch.isspace())
+        return any(
+            p == self.prefix or p.startswith(self.prefix + "/") for p in (path, cleaned)
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["method"] == "OPTIONS":
+        # Preflight is exempt only for the outer prefix guard; the endpoint-level
+        # guard (prefix "") authenticates every method.
+        if scope["type"] != "http" or (scope["method"] == "OPTIONS" and self.prefix):
             await self.app(scope, receive, send)
             return
 
         path = get_route_path(scope)
-        if path != self.prefix and not path.startswith(self.prefix + "/"):
+        if not self._is_protected(path):
             await self.app(scope, receive, send)
             return
 
         keys = settings.api_key_list
         if not keys:
+            if self.require_keys:
+                await JSONResponse(
+                    {"detail": "MCP authentication is not configured"},
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )(scope, receive, send)
+                return
             await self.app(scope, receive, send)
             return
 

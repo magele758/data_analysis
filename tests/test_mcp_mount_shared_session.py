@@ -202,9 +202,125 @@ def test_mount_rejects_reserved_or_invalid_paths(path):
         normalize_mcp_mount_path(path)
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1", " LOCALHOST ", "::1", " [::1] "])
+@pytest.mark.parametrize(
+    "host",
+    ["127.0.0.1", "127.0.0.2", " LOCALHOST ", "::1", " [::1] ", "0:0:0:0:0:0:0:1"],
+)
 def test_loopback_hosts(host):
     assert is_loopback_host(host)
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "100.92.48.55", "example.com", ""])
+def test_non_loopback_hosts(host):
+    assert not is_loopback_host(host)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.2", "0:0:0:0:0:0:0:1", "[::1]", "localhost"])
+def test_standalone_loopback_without_keys_allowed(monkeypatch, host):
+    from app.mcp_server import mcp, run_mcp_server
+
+    monkeypatch.setattr(settings, "API_KEYS", "")
+    run = Mock()
+    monkeypatch.setattr(mcp, "run", run)
+    run_mcp_server(transport="streamable-http", host=host)
+    run.assert_called_once()
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "100.92.48.55"])
+def test_standalone_non_loopback_without_keys_refused(monkeypatch, host):
+    from app.mcp_server import mcp, run_mcp_server
+
+    monkeypatch.setattr(settings, "API_KEYS", "")
+    monkeypatch.setattr(mcp, "run", Mock())
+    with pytest.raises(AuthConfigError):
+        run_mcp_server(transport="streamable-http", host=host)
+
+
+@pytest.mark.parametrize("path", ["/mcp%0A", "/mcp/%0A", "/mcp%0D", "/mcp%00", "/mcp/"])
+def test_mcp_encoded_path_variants_never_bypass_auth(make_app, path):
+    app = make_app()["app"]
+    with TestClient(app, base_url=BASE_URL, follow_redirects=False) as client:
+        for headers in ({}, {"X-API-Key": "wrong-key"}):
+            for method in ("post", "get"):
+                resp = getattr(client, method)(path, headers=MCP_HEADERS | headers)
+                assert resp.status_code in {401, 403, 404, 405, 307}, (path, resp.status_code)
+                assert "Mcp-Session-Id" not in resp.headers
+        resp = client.post("/mcp%0A", headers=MCP_HEADERS, json=INITIALIZE)
+        assert resp.status_code in {401, 403}, resp.status_code
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("path", ["/mcp\n", "/mcp\r", "/mcp/", "/mcp/\n", "/mcp"])
+async def test_direct_asgi_paths_require_key(make_app, path):
+    app = make_app()["app"]
+    for headers in ([], [(b"x-api-key", b"wrong")]):
+        sent = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {
+            "type": "http", "method": "POST", "path": path, "raw_path": path.encode(),
+            "root_path": "", "query_string": b"", "scheme": "http", "http_version": "1.1",
+            "server": ("localhost", 80), "client": ("127.0.0.1", 1),
+            "headers": [(b"host", b"localhost"), (b"accept", b"application/json, text/event-stream"),
+                        (b"content-type", b"application/json")] + headers,
+        }
+        await app(scope, receive, send)
+        status = sent[0]["status"]
+        assert status in {401, 403, 404, 405, 307}, (path, status)
+
+
+def test_mounted_endpoint_itself_is_guarded(make_app):
+    """Bypass the outer middleware: the route endpoint must still authenticate."""
+    app = make_app()["app"]
+    route = next(r for r in app.router.routes if getattr(r, "name", "") == "mcp")
+    from app.security import APIKeyPrefixMiddleware
+
+    assert isinstance(route.endpoint, APIKeyPrefixMiddleware)
+    assert route.endpoint.require_keys and route.endpoint.prefix == ""
+
+
+def test_mount_without_keys_refuses_even_when_auth_not_required(make_app, monkeypatch):
+    app = make_app()["app"]
+    monkeypatch.setattr(settings, "API_KEYS", "")
+    monkeypatch.setattr(settings, "REQUIRE_AUTH", False)
+    with pytest.raises(AuthConfigError, match="No API keys configured"):
+        with TestClient(app, base_url=BASE_URL):
+            pass
+    # Even without lifespan the mounted app never forwards unauthenticated.
+    client = TestClient(app, base_url=BASE_URL, follow_redirects=False)
+    for path in ("/mcp", "/mcp%0A"):
+        resp = client.post(path, headers=MCP_HEADERS, json=INITIALIZE)
+        assert resp.status_code in {401, 403, 404, 503}
+        assert "Mcp-Session-Id" not in resp.headers
+
+
+def test_drop_session_cleans_all_aux_stores_with_padded_id(monkeypatch, tmp_path):
+    from app.catalog.lineage_tracker import _lineage_session_instances
+    from app.catalog.semantic_store import SemanticMetricStore
+    from app.ontology.ontology_engine import OntologyEngine, get_ontology_engine
+    from app.transform.pipeline_dag import PipelineDAG
+    from app.cluster.session_manager import _evict_session_aux_stores
+
+    padded = "  shared-sess  "
+    stores = [
+        MetaRegistry._session_instances, AnalysisTrailLedger._session_instances,
+        ContextStudio._session_instances, _lineage_session_instances,
+        SemanticMetricStore._session_instances, PipelineDAG._session_instances,
+        OntologyEngine._session_instances,
+    ]
+    engine = get_ontology_engine(padded)
+    assert engine.session_id == "shared-sess"
+    for store in stores[:-1]:
+        store[padded] = object()
+    assert "shared-sess" in OntologyEngine._session_instances
+    _evict_session_aux_stores(padded)
+    for store in stores:
+        assert padded not in store and padded.strip() not in store
 
 
 @pytest.mark.parametrize(

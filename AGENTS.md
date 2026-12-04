@@ -47,7 +47,7 @@
 
 ## 🛠️ MCP 接入配置速查
 
-FastAPI 默认关闭 MCP 挂载。设置 `DATA_AGENT_MCP_MOUNT_ENABLED=true` 和 `DATA_AGENT_MCP_MOUNT_PATH=/mcp` 后，Streamable HTTP 复用 REST 的 8000 端口和同一套 `X-API-Key` 鉴权。两侧可复用同一 `session_id`，共享每会话默认 4096 MB 预算与 1800 秒空闲 TTL。会话仅在同一 worker 内共享。
+FastAPI 默认关闭 MCP 挂载。设置 `DATA_AGENT_MCP_MOUNT_ENABLED=true` 和 `DATA_AGENT_MCP_MOUNT_PATH=/mcp` 后，Streamable HTTP 复用 REST 的 8000 端口和同一套 `X-API-Key` 鉴权。两侧可复用同一 `session_id`，共享每会话默认 4096 MB 预算与 1800 秒空闲 TTL。会话仅在同一 worker 内共享。同进程挂载只复用 8000 端口的 `/mcp`，**不监听也不占用 8001 端口**（适合 8001 已被其他服务占用的宿主机）。挂载必须配置 `DATA_AGENT_API_KEYS`，即使 `REQUIRE_AUTH=false` 也不允许空 Key 挂载，否则启动失败。
 
 同进程模式下，`ontology_execute_action` 的 MCP 默认值为 `dry_run=true`，对应 REST 动作的默认值为 `dry_run=false`。请显式传入所需值。独立 MCP 监听非回环接口时必须配置 Key。独立模式使用前请确认端口可用，8001 可能已占用，Helm 的 `mcp-sse` 配置沿用现状。
 

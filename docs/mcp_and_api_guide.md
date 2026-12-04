@@ -23,7 +23,7 @@
 
 ### FastAPI 同进程挂载（Streamable HTTP）
 
-在 FastAPI 进程配置 `DATA_AGENT_MCP_MOUNT_ENABLED=true`、`DATA_AGENT_MCP_MOUNT_PATH=/mcp` 和 `DATA_AGENT_API_KEYS`。挂载默认关闭。启用后，客户端直接连接 `http://localhost:8000/mcp`，使用 REST 的同一组 `X-API-Key`。HTTP 客户端每次请求都应带上 Key。
+在 FastAPI 进程配置 `DATA_AGENT_MCP_MOUNT_ENABLED=true`、`DATA_AGENT_MCP_MOUNT_PATH=/mcp` 和 `DATA_AGENT_API_KEYS`。挂载默认关闭。启用后，客户端直接连接 `http://localhost:8000/mcp`，使用 REST 的同一组 `X-API-Key`。HTTP 客户端每次请求都应带上 Key。同进程挂载只复用 8000 端口的 `/mcp`，**不监听也不占用 8001 端口**（适合 8001 已被其他服务占用的宿主机）。挂载必须配置 `DATA_AGENT_API_KEYS`，即使 `REQUIRE_AUTH=false` 也不允许空 Key 挂载，否则启动失败。
 
 例如先通过 REST `POST /api/v1/import/file` 上传 CSV，再将响应中的 `session_id` 传给 MCP 的 `list_session_datasets` 或 `duckdb_sql_sandbox`。两侧在同一 worker 共享会话及默认 4096 MB 预算、1800 秒空闲 TTL。多个 worker 之间各自持有会话。
 
