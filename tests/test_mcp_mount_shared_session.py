@@ -597,3 +597,69 @@ def test_mount_preserves_data_agent_log_handler(make_app):
     assert len(handlers) == 1
     module["mount_mcp_on_app"](module["app"])
     assert [handler for handler in root.handlers if getattr(handler, "_data_agent_handler", False)] == handlers
+
+
+def _pause_close(ctx, entered, release):
+    original = ctx.close
+
+    def paused_close():
+        entered.set()
+        assert release.wait(timeout=10)
+        original()
+
+    ctx.close = paused_close
+
+
+@pytest.mark.parametrize("path", ["drop", "ttl"])
+@pytest.mark.parametrize("victim,successor", [(" sales ", "sales"), ("sales", "sales")])
+def test_aux_state_created_during_paused_close_is_not_evicted(path, victim, successor):
+    import threading
+
+    from app.ontology.ontology_engine import OntologyEngine
+
+    manager = SessionManager()
+    global_engine = OntologyEngine._session_instances.get("_global")
+    entered, release = threading.Event(), threading.Event()
+    errors = []
+    try:
+        victim_ctx = manager.get_or_create_session(victim)
+        _fill_exact_aux(victim, "old_victim")
+        _register_kept_ontology(victim, "OldSale")
+        _pause_close(victim_ctx, entered, release)
+
+        def reclaim():
+            try:
+                if path == "drop":
+                    assert manager.drop_session(victim) is True
+                else:
+                    victim_ctx.last_accessed_at = time.time() - (settings.SESSION_TTL_SECONDS + 30)
+                    manager._cleanup_expired_sessions()
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        worker = threading.Thread(target=reclaim)
+        worker.start()
+        assert entered.wait(timeout=10), "close() was never reached"
+        try:
+            # Reclaimer is parked inside close(); the manager lock must be free.
+            new_ctx = manager.get_or_create_session(successor)
+            assert new_ctx is not victim_ctx
+            state = _fill_exact_aux(successor, "new_live")
+            engine = _register_kept_ontology(successor, "NewLiveSale")
+        finally:
+            release.set()
+            worker.join(timeout=10)
+        assert not worker.is_alive() and not errors
+
+        assert manager.get_session(successor) is new_ctx
+        _assert_exact_intact(successor, "new_live", state)
+        assert OntologyEngine._session_instances.get("sales") is engine
+        live = engine.get_object_type("NewLiveSale")
+        assert live is not None and live.description == "NewLiveSale"
+        assert OntologyEngine._session_instances.get("_global") is global_engine
+        if victim != successor:
+            _assert_exact_gone(victim)
+    finally:
+        release.set()
+        manager.drop_session(victim)
+        manager.drop_session(successor)

@@ -324,14 +324,15 @@ class SessionManager:
     def drop_session(self, session_id: str) -> bool:
         _validate_session_id(session_id)
         sess: Optional[SessionContext] = None
-        active_ids: List[str] = []
         with self._lock:
             if session_id in self._sessions:
                 sess = self._sessions.pop(session_id)
-                active_ids = list(self._sessions)
+                # Aux-store eviction must be atomic with the removal above: the aux
+                # stores' locks are leaf locks (pure dict ops, never re-enter
+                # SessionManager), and passing the live id list avoids re-locking.
+                _evict_session_aux_stores(session_id, list(self._sessions))
         if sess is not None:
             sess.close()
-            _evict_session_aux_stores(session_id, active_ids)
             return True
         return False
 
@@ -357,9 +358,11 @@ class SessionManager:
             for sid in expired_ids:
                 expired_sessions.append((sid, self._sessions.pop(sid)))
             active_ids = list(self._sessions)
-        for sid, sess in expired_sessions:
+            # Evict while still holding the lock (see drop_session); close() may block.
+            for sid, _ in expired_sessions:
+                _evict_session_aux_stores(sid, active_ids)
+        for _, sess in expired_sessions:
             sess.close()
-            _evict_session_aux_stores(sid, active_ids)
 
     def _start_cleanup_thread(self):
         def _loop():
