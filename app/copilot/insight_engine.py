@@ -15,19 +15,32 @@ narrative scaffold that such an Agent orchestrates. `intent` here is only a ligh
 keyword bias, not full NLU.
 """
 
+import copy
+import math
+import re
 from typing import Any, Dict, List, Optional
 
+import duckdb
+
+from app.cluster.session_manager import SessionManager
 from app.copilot.llm_ranker import rank_insights
 from app.operators.eda import run_eda_profile
 from app.operators.correlation import run_correlation_analysis
 from app.operators.insights.outliers import detect_outliers
 from app.operators.insights.trends import detect_trends
 from app.operators.insights.dominance import detect_dominance
+from app.engine.evidence import structured_evidence
 from app.engine.schema_infer import SemanticType
+from app.engine.sql_guard import safe_table_ref
 
 # Bound the fan-out so discovery stays fast on wide tables.
 _MAX_MEASURES = 5
 _MAX_DIMS = 3
+
+_OUTLIER_METHODS = ("z_score", "iqr", "mad")
+_RATIO_NAME = re.compile(r"(rate|ratio|pct|percent|share|率|占比|比例)", re.I)
+# Window dates and the completeness watermark are business facts. The engine never fills them.
+_TIME_MUST_FILL = ["time.base_start", "time.base_end", "time.current_start", "time.current_end", "time.complete_until"]
 
 
 def _roles(profile: Dict[str, Any]):
@@ -77,6 +90,54 @@ def _mk(insight_id, itype, title, detail, severity, columns, evidence):
     }
 
 
+def _baseline_text(r: Dict[str, Any], method: str) -> str:
+    if method == "mad":
+        return f"中位数 {r.get('baseline_median')}, MAD {r.get('baseline_mad')}, 修正 z≥阈值"
+    if method == "iqr":
+        return "IQR 1.5 倍四分位距规则"
+    return f"均值 {r.get('baseline_mean')}, 标准差 {r.get('baseline_std')}"
+
+
+_NUMERIC_TYPE = re.compile(r"^(U?(TINY|SMALL|BIG|HUGE)?INT(EGER)?|DOUBLE|FLOAT\d*|REAL|DECIMAL(\(.*\))?|NUMERIC(\(.*\))?)$")
+
+
+def _fallback_profile(session_id: str, dataset_name: str) -> Dict[str, Any]:
+    """Role-only profile from DESCRIBE + COUNT(*). Never runs STDDEV_SAMP/SKEWNESS, which DuckDB
+    rejects on all-Inf/NaN or +-1e308 columns, so MAD can still apply its own finite filtering."""
+    sess = SessionManager().get_session(session_id)
+    if not sess:
+        raise ValueError(f"Session '{session_id}' not found")
+    con = sess.get_duckdb_conn()
+    ref = safe_table_ref(dataset_name)
+    with sess._lock:
+        described = con.execute(f"DESCRIBE {ref}").fetchall()
+        total = int(con.execute(f"SELECT COUNT(*) FROM {ref}").fetchone()[0] or 0)
+    columns: Dict[str, Any] = {}
+    for row in described:
+        name, ctype = str(row[0]), str(row[1]).upper()
+        if _NUMERIC_TYPE.match(ctype):
+            role = SemanticType.MEASURE.value
+        elif ctype.startswith(("DATE", "TIMESTAMP", "TIME")):
+            role = SemanticType.DIMENSION_TEMPORAL.value
+        elif ctype.startswith(("VARCHAR", "CHAR", "TEXT", "STRING")):
+            role = SemanticType.DIMENSION_CATEGORICAL.value
+        else:
+            continue
+        columns[name] = {"column_name": name, "physical_type": ctype, "semantic_type": role}
+    return {"dataset_name": dataset_name, "total_rows": total, "columns": columns, "profile_fallback": True}
+
+
+def _sanitize_json(value: Any) -> Any:
+    """Recursively replace non-finite floats with None so the payload is strict JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(v) for v in value]
+    return value
+
+
 def discover_insights(
     session_id: str,
     dataset_name: str,
@@ -85,9 +146,20 @@ def discover_insights(
     category_col: Optional[str] = None,
     time_col: Optional[str] = None,
     max_insights: int = 8,
+    outlier_method: str = "z_score",
 ) -> Dict[str, Any]:
     """Run intent-biased Analysis Actions and assemble insights + graph + story."""
-    profile = run_eda_profile(session_id, dataset_name)
+    if outlier_method not in _OUTLIER_METHODS:
+        raise ValueError(f"outlier_method must be one of {list(_OUTLIER_METHODS)}, got {outlier_method!r}")
+    caveats: List[Dict[str, Any]] = []
+    try:
+        profile = run_eda_profile(session_id, dataset_name)
+    except (ValueError, duckdb.CatalogException):
+        raise
+    except duckdb.Error as exc:
+        # Numeric overflow in EDA moments must not block outlier detection (e.g. MAD on 1e308 / Inf).
+        caveats.append({"action": "eda_profile", "column": None, "error": str(exc)})
+        profile = _fallback_profile(session_id, dataset_name)
     measures, dims_cat, dims_time = _roles(profile)
     if target_metric and target_metric not in measures:
         measures = [target_metric] + measures
@@ -96,24 +168,31 @@ def discover_insights(
     actions = _intent_actions(intent)
 
     insights: List[Dict[str, Any]] = []
-    caveats: List[Dict[str, Any]] = []
+    v2_ctx: Dict[str, Any] = {}
     n = 0
 
     def _fail(action: str, column: Optional[str], exc: Exception) -> None:
         caveats.append({"action": action, "column": column, "error": str(exc)})
 
     # Action: anomalies (per measure)
+    anomaly_measures: List[str] = []
     if "anomaly" in actions:
         for m in measures:
             try:
-                r = detect_outliers(session_id, dataset_name, m, method="z_score")
+                r = detect_outliers(session_id, dataset_name, m, method=outlier_method)
+                if r.get("evaluable") is False:
+                    reason = next((c for c in (r.get("evidence") or {}).get("caveats", []) if "not evaluable" in c), "not evaluable")
+                    caveats.append({"action": "anomaly", "column": m, "evaluable": False, "note": reason})
+                    continue
                 cnt = r.get("outlier_count", 0)
                 if cnt > 0:
                     total = max(1, profile.get("total_rows", 1))
                     insights.append(_mk(f"i{n}", "anomaly",
                         f"指标 {m} 存在 {cnt} 个异常点",
-                        f"「{m}」检出 {cnt} 个离群点（均值 {r.get('baseline_mean')}, 标准差 {r.get('baseline_std')}），需关注数据质量或业务突发。",
-                        cnt / total * 5, [m], r)); n += 1
+                        f"「{m}」检出 {cnt} 个离群点（{_baseline_text(r, outlier_method)}），需关注数据质量或业务突发。",
+                        cnt / total * 5, [m], r))
+                    v2_ctx[f"i{n}"] = (r.get("evidence"), {"outlier_method": outlier_method, "metric": m})
+                    anomaly_measures.append(m); n += 1
             except Exception as exc:
                 _fail("anomaly", m, exc)
 
@@ -131,7 +210,9 @@ def discover_insights(
                 insights.append(_mk(f"i{n}", "correlation",
                     f"{p['col1']} 与 {p['col2']} {p['strength']} 线性相关 (r={p['r']})",
                     f"「{p['col1']}」与「{p['col2']}」呈 {p['strength']} 线性相关（r={p['r']}, p={p['p_value']}, q={q}）。这是相关，不是因果效应。",
-                    abs(p["r"]), [p["col1"], p["col2"]], p)); n += 1
+                    abs(p["r"]), [p["col1"], p["col2"]], p))
+                v2_ctx[f"i{n}"] = (r.get("evidence"), {"columns": [p["col1"], p["col2"]], "group_col": cat})
+                n += 1
         except Exception as exc:
             _fail("correlation", None, exc)
 
@@ -151,7 +232,9 @@ def discover_insights(
                     insights.append(_mk(f"i{n}", "dominance",
                         f"{m} 在 {cat} 上高度集中 (Gini={gini})",
                         f"按「{cat}」看「{m}」头部集中：Gini={gini}，{r.get('pareto_80_rule_ratio')}。",
-                        gini, [cat, m], r)); n += 1
+                        gini, [cat, m], r))
+                    v2_ctx[f"i{n}"] = (r.get("evidence"), {"category_col": cat, "metric": m})
+                    n += 1
             except Exception as exc:
                 _fail("dominance", m, exc)
 
@@ -164,17 +247,23 @@ def discover_insights(
                     insights.append(_mk(f"i{n}", "trend",
                         f"{m} 随 {tcol} 呈{r.get('trend_direction')}趋势",
                         f"「{m}」随「{tcol}」呈显著{r.get('trend_direction')}趋势（斜率 {r.get('slope')}, R²={r.get('r_squared')}）。",
-                        r.get("r_squared", 0), [tcol, m], r)); n += 1
+                        r.get("r_squared", 0), [tcol, m], r))
+                    v2_ctx[f"i{n}"] = (r.get("evidence"), {"time_col": tcol, "metric": m})
+                    n += 1
             except Exception as exc:
                 _fail("trend", m, exc)
 
     insights, rank_meta = rank_insights(insights)
     insights = insights[:max_insights]
+    for ins in insights:
+        src, params = v2_ctx.get(ins["id"], (None, {}))
+        ins["evidence_v2"] = _evidence_v2(session_id, dataset_name, ins, src, params, tcol, profile)
 
+    next_actions = _build_next_actions(session_id, dataset_name, measures, cat, tcol, anomaly_measures, target_metric)
     graph = _build_graph(insights)
-    narrative = _build_narrative(dataset_name, profile, insights, graph, intent)
+    narrative = _build_narrative(dataset_name, profile, insights, graph, intent, next_actions)
 
-    return {
+    return _sanitize_json({
         "dataset_name": dataset_name,
         "intent": intent,
         "actions_run": sorted(actions),
@@ -182,10 +271,157 @@ def discover_insights(
         "insights": insights,
         "insight_graph": graph,
         "narrative": narrative,
+        "next_actions": next_actions,
         "caveats": caveats,
         "ranking_method": rank_meta["ranking_method"],
         "ranking_caveat": rank_meta["caveat"],
+    })
+
+
+def _evidence_v2(session_id, dataset_name, insight, src, params, tcol, profile) -> Dict[str, Any]:
+    """Versioned evidence for one insight. The legacy `evidence` field stays untouched."""
+    src = src if isinstance(src, dict) else {}
+    itype = insight["type"]
+    columns = insight["subject"]["columns"]
+    rows_total = profile.get("total_rows")
+    caveats = [str(c) for c in (src.get("caveats") or [])]
+    time_related = itype == "trend"
+    try:
+        duration = float(src.get("duration_ms") or 0.0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    return structured_evidence(
+        operator=str(src.get("operator") or f"discover_insights.{itype}"),
+        method=str(src.get("method") or itype),
+        session_id=session_id,
+        dataset_name=dataset_name,
+        parameters={"insight_id": insight["id"], "insight_type": itype, **params},
+        population={
+            "total_rows": rows_total,
+            "rows_scanned": src.get("rows_scanned"),
+            "rows_used": src.get("rows_used"),
+            "nulls_dropped": src.get("nulls_dropped"),
+        },
+        metric_semantics={"kind": "unspecified", "columns": columns, "additive_over_time": None, "unit": "source_unit"},
+        time_semantics={
+            "column": tcol if time_related else None,
+            "completeness": "unknown" if time_related else "not_applicable",
+            "contract": "descriptive_insight",
+        },
+        assumptions=[
+            "Insight is a descriptive statistical signal over the loaded table, not a causal claim.",
+            "Metric additivity is not verified; confirm semantics before using compare_metric or decompose_change.",
+        ],
+        warnings=caveats,
+        truncation=_truncation_block(insight),
+        sql=[str(q) for q in (src.get("sql") or [])],
+        duration_ms=duration,
+    )
+
+
+def _truncation_block(insight: Dict[str, Any]) -> Dict[str, Any]:
+    """Report whether the operator returned a sample of a larger population."""
+    payload = insight.get("evidence") if isinstance(insight.get("evidence"), dict) else {}
+    itype = insight.get("type")
+    block: Dict[str, Any] = {"truncated": False, "outlier_sample_limit": 10, "returned_samples": None}
+    if itype == "anomaly":
+        sample = payload.get("outliers") or []
+        total = int(payload.get("outlier_count") or 0)
+        returned = payload.get("outlier_sample_size")
+        if returned is None:
+            returned = len(sample)
+        returned = int(returned)
+        block.update({
+            "truncated": bool(total > returned),
+            "returned_samples": returned,
+            "total_outliers": total,
+        })
+    elif itype == "dominance":
+        shown = payload.get("top_contributors") or []
+        total = int(payload.get("total_categories") or 0)
+        returned = len(shown)
+        block.update({
+            "truncated": bool(total > returned),
+            "returned_samples": returned,
+            "total_categories": total,
+        })
+    elif itype == "trend":
+        preview = payload.get("series_preview") or []
+        nested = payload.get("evidence") if isinstance(payload.get("evidence"), dict) else {}
+        returned = len(preview)
+        raw_total = nested.get("rows_used")
+        try:
+            total = int(raw_total) if raw_total is not None else returned
+        except (TypeError, ValueError):
+            total = returned
+        block.update({
+            "truncated": bool(total > returned),
+            "returned_samples": returned,
+            "total_rows": total,
+        })
+    return block
+
+
+def _next_time_template(time_col: Optional[str]) -> Dict[str, Any]:
+    # Dates stay None on purpose: the caller fills them. complete_until is a business watermark.
+    return {
+        "column": time_col, "input_mode": "date", "timezone": "UTC", "grain": "month",
+        "base_start": None, "base_end": None, "current_start": None, "current_end": None,
+        "completeness": "strict", "complete_until": None,
+        "require_aligned": True, "require_equal_buckets": True,
     }
+
+
+def _build_next_actions(session_id, dataset_name, measures, cat, tcol, anomaly_measures, target_metric) -> List[Dict[str, Any]]:
+    """Hand-off templates for the contract tools. Never fills `time.complete_until` or window dates."""
+    if not measures:
+        return []
+    focus = target_metric or (anomaly_measures[0] if anomaly_measures else measures[0])
+    must_fill = list(_TIME_MUST_FILL)
+    if not tcol:
+        must_fill.insert(0, "time.column")
+
+    def base(metric: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "session_id": session_id, "dataset_name": dataset_name, "metric": metric,
+            "time": _next_time_template(tcol), "filters": {}, "invalid_rows": "reject",
+        }
+
+    sum_metric = {"kind": "sum", "column": focus, "unit": "source_unit"}
+    actions: List[Dict[str, Any]] = [{
+        "tool": "compare_metric",
+        "reason": f"先用严格时间契约比较「{focus}」基期与当期；确认它是可加总的流量指标（不是比例/余额/去重人数），并核对窗口完整性。",
+        "request_template": base(dict(sum_metric)),
+        "caller_must_fill": list(must_fill),
+    }]
+    if cat:
+        tpl = base(dict(sum_metric))
+        tpl.update({"mode": "dimension", "dimension": cat, "top_k": 50})
+        actions.append({
+            "tool": "decompose_change",
+            "reason": f"按「{cat}」把「{focus}」的总变化拆成加法贡献（仅适用于可加总的 sum 指标）。",
+            "request_template": tpl, "caller_must_fill": list(must_fill),
+        })
+        ratio_named = [m for m in measures if _RATIO_NAME.search(str(m))]
+        if len(measures) >= 2 or ratio_named:
+            num, den = (measures[0], measures[1]) if len(measures) >= 2 else (None, None)
+            rtpl = base({"kind": "ratio", "numerator": num, "denominator": den, "unit": "ratio"})
+            rtpl.update({"mode": "ratio_dimension", "dimension": cat, "top_k": 50})
+            rfill = list(must_fill) + ["metric.numerator", "metric.denominator"]
+            actions.append({
+                "tool": "decompose_change",
+                "reason": f"若关心的是率/占比（分子/分母），按「{cat}」做率效应与结构效应拆解；请确认分子分母列，不要对率直接求和。",
+                "request_template": rtpl, "caller_must_fill": rfill,
+            })
+    anomaly_col = anomaly_measures[0] if anomaly_measures else focus
+    stpl = base(dict(sum_metric))
+    stpl.update({"method": "mad", "anomaly_column": anomaly_col, "reference": "base", "removal": "row", "limit": 20})
+    actions.append({
+        "tool": "analyze_sensitivity",
+        "reason": ("已检出异常点，" if anomaly_measures else "") + f"用 MAD 稳健法检查「{anomaly_col}」中的极端记录对期间变化的影响。",
+        "request_template": stpl, "caller_must_fill": list(must_fill),
+    })
+    return copy.deepcopy(actions)
 
 
 def _build_graph(insights: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -204,7 +440,7 @@ def _build_graph(insights: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {"nodes": nodes, "edges": edges}
 
 
-def _build_narrative(dataset_name, profile, insights, graph, intent) -> Dict[str, Any]:
+def _build_narrative(dataset_name, profile, insights, graph, intent, next_actions=None) -> Dict[str, Any]:
     """Compose a coherent data story from the ranked insights and their relationships."""
     rows = profile.get("total_rows", "?")
     score = profile.get("quality_score", "?")
@@ -227,5 +463,12 @@ def _build_narrative(dataset_name, profile, insights, graph, intent) -> Dict[str
         sections.append(f"洞察关联：{rel}。多条洞察围绕同一指标/维度，提示存在共同的业务驱动因子，可进一步做归因下钻。")
 
     top = insights[0]
-    recommendation = f"优先关注「{top['title']}」（严重度 {top['severity']}），建议用 driver_attribution_analysis 对相关指标做因子级归因。"
+    if next_actions:
+        tools = " → ".join(dict.fromkeys(a["tool"] for a in next_actions))
+        recommendation = (
+            f"优先关注「{top['title']}」（严重度 {top['severity']}），建议按 next_actions 中的契约工具核查：{tools}。"
+            "调用前由调用方补齐 caller_must_fill（含 time.complete_until 数据完整性水位，引擎不代填）。"
+        )
+    else:
+        recommendation = f"优先关注「{top['title']}」（严重度 {top['severity']}），未识别到数值指标，请指定 target_metric 后再生成契约工具调用模板。"
     return {"headline": headline, "sections": sections, "recommendation": recommendation}

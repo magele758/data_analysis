@@ -80,7 +80,7 @@ class OutliersRequest(BaseModel):
     dataset_name: str
     metric: str
     dimension_cols: Optional[List[str]] = None
-    method: str = Field("z_score", description="'z_score', 'iqr', 'isolation_forest'")
+    method: str = Field("z_score", description="'z_score', 'iqr', 'mad' (robust modified z-score), 'isolation_forest'. Every method returns evaluable=false (outlier_count=0, not 'no anomalies') when the column has no non-null rows or only non-finite values (NaN/Inf; dropped values are recorded as non_finite_dropped in evidence.caveats); mad also returns evaluable=false when MAD=0.")
     threshold: float = 3.0
     top_k: int = 10
 
@@ -149,6 +149,7 @@ class InsightDiscoverRequest(BaseModel):
     category_col: Optional[str] = None
     time_col: Optional[str] = None
     max_insights: int = 8
+    outlier_method: Literal['z_score', 'iqr', 'mad'] = 'z_score'
 
 class RunExampleRequest(BaseModel):
     session_id: Optional[str] = None
