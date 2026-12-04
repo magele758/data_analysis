@@ -707,12 +707,9 @@ def test_non_scalar_in_set_fails_one_rule_without_conversion_error():
     list_row, array_row, count_row = body["assertion_results"]
     assert list_row["passed"] is False
     assert array_row["passed"] is False
-    assert list_row["message"] == (
-        "in_set only supports scalar columns; got non-scalar column type DECIMAL(10,2)[]"
-    )
-    assert array_row["message"] == (
-        "in_set only supports scalar columns; got non-scalar column type DECIMAL(10,2)[2]"
-    )
+    expected = "in_set only supports scalar columns; got non-scalar column type DECIMAL[]"
+    assert list_row["message"] == expected
+    assert array_row["message"] == expected
     assert count_row["passed"] is True
     report, text = _mcp_report(session_id, "q_arr", rules)
     assert "ConversionException" not in text
@@ -858,9 +855,10 @@ def test_enum_with_brackets_is_scalar_but_enum_array_is_not():
 def _stdio_session(requests):
     """Drive `python -m app.mcp_server` over real stdio; return (frames, raw stdout lines)."""
     root = Path(__file__).resolve().parent.parent
-    # WARNING keeps the third-party INFO request chatter out of the way: any
-    # warning our own code logs to stdout (the old _scan_error did) must show up.
-    env = {**os.environ, "PYTHONPATH": str(root), "DATA_AGENT_MCP_TRANSPORT": "stdio", "DATA_AGENT_LOG_LEVEL": "WARNING"}
+    # Default INFO level on purpose: the MCP SDK's "Processing request" records must
+    # land on stderr, never between JSON-RPC frames on stdout.
+    env = {k: v for k, v in os.environ.items() if k not in ("DATA_AGENT_LOG_LEVEL", "LOG_LEVEL")}
+    env.update({"PYTHONPATH": str(root), "DATA_AGENT_MCP_TRANSPORT": "stdio"})
     proc = subprocess.Popen(
         [sys.executable, "-m", "app.mcp_server"],
         cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -932,6 +930,85 @@ def test_stdio_scan_error_keeps_stdout_pure_json_rpc(tmp_path):
     ok = json.loads(by_id[4]["result"]["content"][0]["text"])
     assert ok["status"] == "success"
     assert ok["quality_report"]["assertion_results"][0]["passed"] is True
+
+
+# ---------------- audit round 4: INFO stdio, enum redaction, FLT_MAX, raw ints ----------------
+
+CANARY = "secret_canary_enum_val"
+FLT_MAX_READBACK = 3.4028234663852886e+38
+
+
+def test_enum_array_in_set_redacts_labels_and_keeps_siblings():
+    session_id = "p2c_r4_enum"
+    con = SessionManager().get_or_create_session(session_id).get_duckdb_conn()
+    con.execute(f"CREATE OR REPLACE TABLE q_enum (e ENUM('{CANARY}', 'other')[], n INTEGER)")
+    con.execute(f"INSERT INTO q_enum VALUES (['{CANARY}'], 1)")
+    assert con.execute("DESCRIBE q_enum").fetchall()[0][1].count(CANARY) == 1  # type string does carry it
+    rules = [
+        {"type": "in_set", "column": "e", "values": ["other"]},
+        {"type": "in_set", "column": "n", "values": [1]},
+        {"type": "row_count", "min_rows": 1, "max_rows": 1},
+    ]
+    response = _post_quality(session_id, "q_enum", rules)
+    assert response.status_code == 200
+    assert CANARY not in response.text
+    rows = response.json()["assertion_results"]
+    assert rows[0]["passed"] is False
+    assert rows[0]["message"] == "in_set only supports scalar columns; got non-scalar column type ENUM[]"
+    assert rows[1]["passed"] is True and rows[2]["passed"] is True
+    report, text = _mcp_report(session_id, "q_enum", rules)
+    assert CANARY not in text
+    assert [r["passed"] for r in report["assertion_results"]] == [False, True, True]
+
+
+def test_non_scalar_kind_names_are_coarse():
+    con = duckdb.connect()
+    con.execute(
+        f"CREATE TABLE t4 (s STRUCT(a VARCHAR), m MAP(VARCHAR, INTEGER), l INTEGER[], "
+        f"u UNION(x INTEGER, {CANARY} VARCHAR))"
+    )
+    res = _suite(con, [
+        {"type": "in_set", "column": c, "values": [1]} for c in ("s", "m", "l", "u")
+    ], table="t4")["assertion_results"]
+    assert [r["message"].rsplit(" ", 1)[1] for r in res] == ["STRUCT", "MAP", "INTEGER[]", "UNION"]
+    assert CANARY not in json.dumps(res)
+
+
+def test_float_max_finite_matches_and_overflow_is_filtered():
+    con = _typed_con("f FLOAT")
+    con.execute("INSERT INTO t3 VALUES (3.4028234663852886e+38)")
+    read_back = con.execute("SELECT f FROM t3").fetchone()[0]
+    assert read_back == FLT_MAX_READBACK
+    res = _suite(con, [
+        {"type": "in_set", "column": "f", "values": [read_back]},
+        {"type": "in_set", "column": "f", "values": [3.5e38]},
+    ], table="t3")["assertion_results"]
+    assert res[0]["unexpected_count"] == 0 and res[0]["passed"] is True
+    assert res[1]["unexpected_count"] == 1 and res[1]["passed"] is False
+
+
+def test_raw_json_bigint_matches_exactly_over_rest_and_mcp():
+    session_id = "p2c_r4_raw_int"
+    con = SessionManager().get_or_create_session(session_id).get_duckdb_conn()
+    con.execute("CREATE OR REPLACE TABLE q_raw (v BIGINT)")
+    con.execute("INSERT INTO q_raw VALUES (9007199254740993)")
+    body = (
+        '{"session_id": "%s", "table": "q_raw", "rules": '
+        '[{"type": "in_set", "column": "v", "values": [9007199254740993]}, '
+        '{"type": "in_set", "column": "v", "values": [9007199254740992]}]}' % session_id
+    )
+    response = _rest_client().post(
+        "/api/v1/observability/assert", content=body, headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 200
+    rows = response.json()["assertion_results"]
+    assert (rows[0]["passed"], rows[0]["unexpected_count"]) == (True, 0)
+    assert (rows[1]["passed"], rows[1]["unexpected_count"]) == (False, 1)
+
+    report, _text = _mcp_report(session_id, "q_raw", [
+        {"type": "in_set", "column": "v", "values": [9007199254740993]}])
+    row = report["assertion_results"][0]
+    assert (row["passed"], row["unexpected_count"]) == (True, 0)
 
 
 def test_scan_error_path_emits_no_log_records(caplog, capsys):

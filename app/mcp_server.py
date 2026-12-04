@@ -2,6 +2,7 @@ import os
 from app.ontology.ontology_engine import get_ontology_engine
 import json
 import logging
+import sys
 from typing import List, Optional, Dict, Any
 from fastmcp import FastMCP
 from app.cluster.session_manager import SessionManager
@@ -1102,6 +1103,16 @@ def audit_agent_context_health(session_id: str = "_global") -> str:
     res = ContextHealthAuditor.audit_session_health(session_id)
     return json.dumps({"status": "success", **res}, ensure_ascii=False)
 
+def _redirect_stdout_log_handlers_to_stderr() -> None:
+    """stdio 的 stdout 只能承载 JSON-RPC 帧：把指向 stdout 的日志 handler 改写到 stderr。"""
+    loggers = [logging.getLogger()]
+    loggers += [lg for lg in logging.Logger.manager.loggerDict.values() if isinstance(lg, logging.Logger)]
+    for lg in loggers:
+        for handler in lg.handlers:
+            if isinstance(handler, logging.StreamHandler) and handler.stream in (sys.stdout, sys.__stdout__):
+                handler.setStream(sys.stderr)
+
+
 def run_mcp_server(
     transport: Optional[str] = None,
     host: Optional[str] = None,
@@ -1110,6 +1121,7 @@ def run_mcp_server(
 ) -> None:
     transport = (transport or settings.MCP_TRANSPORT or "stdio").strip().lower()
     if transport == "stdio":
+        _redirect_stdout_log_handlers_to_stderr()
         mcp.run()
     elif transport in {"streamable-http", "http"}:
         mcp.run(

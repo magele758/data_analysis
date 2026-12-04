@@ -44,9 +44,6 @@ _INTEGER_CAST = {
     "UBIGINT": "UBIGINT",
     "UHUGEINT": "UHUGEINT",
 }
-# Exact maxima of finite binary32 / binary64. Values beyond them cannot match.
-_FLOAT32_MAX = Decimal((2 ** 24 - 1) * 2 ** 104)
-_FLOAT64_MAX = Decimal((2 ** 53 - 1) * 2 ** 971)
 _NUMBER_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
 _DECIMAL_TYPE_RE = re.compile(r"^(DECIMAL|NUMERIC)\(\s*(\d+)\s*,\s*(\d+)\s*\)$")
 _DECIMAL_CTX = Context(prec=80)
@@ -170,11 +167,7 @@ def _float_param(value: Any, float_type: str) -> Optional[float]:
         return None
     if parsed != 0 and (parsed.adjusted() > 310 or parsed.adjusted() < -330):
         return None
-    limit = _FLOAT32_MAX if float_type == "FLOAT" else _FLOAT64_MAX
     try:
-        with localcontext(_DECIMAL_CTX):
-            if parsed.copy_abs() > limit:
-                return None
         number = float(parsed)
         if not math.isfinite(number):
             return None
@@ -182,7 +175,12 @@ def _float_param(value: Any, float_type: str) -> Optional[float]:
         if number == 0.0 and parsed != 0:
             return None
         if float_type == "FLOAT":
-            number32 = struct.unpack("!f", struct.pack("!f", number))[0]
+            # binary32 rounding, not a hand-written Decimal cap: FLT_MAX read back
+            # as 3.4028234663852886e+38 must still match.
+            try:
+                number32 = struct.unpack("!f", struct.pack("!f", number))[0]
+            except OverflowError:
+                return None
             if not math.isfinite(number32) or (number32 == 0.0 and parsed != 0):
                 return None
     except (ValueError, OverflowError, DecimalException, TypeError, struct.error):
@@ -436,8 +434,15 @@ class DataQualityAssertions:
         family = _type_family(col_type)
         cast_type = None
         if family == "non_scalar":
+            # Never echo col_type: ENUM labels / STRUCT fields would leak cell-domain values.
+            stripped = col_type.strip()
+            base = stripped.upper().split("(", 1)[0].split("[", 1)[0].strip()
+            if stripped.endswith("]"):
+                kind = f"{base}[]"
+            else:
+                kind = base if base in _COMPOSITE_BASES else "non_scalar"
             raise ValueError(
-                f"in_set only supports scalar columns; got non-scalar column type {col_type}"
+                f"in_set only supports scalar columns; got non-scalar column type {kind}"
             )
         if family == "numeric":
             bound, cast_type = _numeric_bindings(values, col_type)
