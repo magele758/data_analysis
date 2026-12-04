@@ -4,6 +4,17 @@ Two ingestion paths land data in one session; all analytics run on session table
 Catalog / metrics / DAG / lineage are scoped per `session_id` (isolated across sessions).
 Use `tools/list` to discover the schemas exposed by the running server.
 
+FastAPI mounts Streamable HTTP on port 8000 when `DATA_AGENT_MCP_MOUNT_ENABLED=true`
+and uses `DATA_AGENT_MCP_MOUNT_PATH=/mcp` by default. The mount is off by default.
+Send the REST `X-API-Key` and reuse the same `session_id` on the same worker.
+The default per-session budget is 4096 MB and the idle TTL is 1800 seconds.
+Workers have independent sessions. For independent MCP HTTP or SSE listeners,
+check port availability first, including on 8001. Non-loopback listeners require
+`X-API-Key`. The Helm `mcp-sse` configuration stays as deployed.
+
+When REST and MCP share a process, MCP `ontology_execute_action` defaults to
+`dry_run=true` and the corresponding REST action defaults to `dry_run=false`.
+
 | Tool Name | Category | Key Parameters | Return Value |
 | :--- | :--- | :--- | :--- |
 | `import_excel_or_csv` | Ingestion (Path A) | `file_path`, `dataset_name`, `sheet_name` (omit = first worksheet; unknown name is an error), `limit` | `session_id`, `row_count`, `column_count`, `summary`. Legacy `.xls` is rejected |

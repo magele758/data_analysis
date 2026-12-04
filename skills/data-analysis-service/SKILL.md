@@ -9,10 +9,19 @@ Provides high-performance, stateless in-memory analytics, large Excel/CSV stream
 
 ## Quick Start Workflows
 
-Run `python -m app.mcp_server` for stdio. For Streamable HTTP, run
-`DATA_AGENT_MCP_TRANSPORT=streamable-http python -m app.mcp_server` and point
-the MCP client at `http://127.0.0.1:8001/mcp`. Set `DATA_AGENT_MCP_HOST`,
-`DATA_AGENT_MCP_SSE_PORT`, or `DATA_AGENT_MCP_PATH` to override the default endpoint.
+Run `python -m app.mcp_server` for stdio. To share sessions with REST, enable
+`DATA_AGENT_MCP_MOUNT_ENABLED=true` and `DATA_AGENT_MCP_MOUNT_PATH=/mcp` on
+FastAPI. Mounting is off by default. Connect a Streamable HTTP client to
+`http://localhost:8000/mcp` using the same `X-API-Key` as REST. Reuse the
+REST `session_id` in MCP tools on the same worker. Both share the default
+4096 MB per-session budget and 1800-second idle TTL. Sessions are worker-local.
+
+For a standalone Streamable HTTP listener, set
+`DATA_AGENT_MCP_TRANSPORT=streamable-http` and choose an available port with
+`DATA_AGENT_MCP_SSE_PORT`. Port 8001 may already be in use. Set
+`DATA_AGENT_MCP_HOST` and `DATA_AGENT_MCP_PATH` as needed. For a non-loopback
+HTTP or SSE listener, configure `DATA_AGENT_API_KEYS` and send `X-API-Key`.
+The Helm `mcp-sse` configuration stays as deployed.
 
 ### 1. Two Ingestion Paths → One Analytical Session
 * **Path A — Database Connectors**: Call `connect_and_load_db` to connect to PostgreSQL/MySQL/MSSQL/SQLite/File with projection & predicate pushdown. `mode="materialize"` (default, ConnectorX) or `mode="scanner"` (DuckDB ATTACH + pushdown for PG/MySQL).
@@ -25,7 +34,7 @@ the MCP client at `http://127.0.0.1:8001/mcp`. Set `DATA_AGENT_MCP_HOST`,
 * **Inspect Schema**: Invoke `ontology_list_schema` to discover all business `InterfaceType`s, `ObjectType`s, `LinkType`s, `ActionType`s, and `FunctionType`s.
 * **Polymorphic Interfaces & Querying Entities**: Invoke `ontology_query_objects` (or `ontology_query_interfaces`) to search entity instances. `InterfaceType` defines shared abstract properties with multi-level inheritance (`extends`); `ObjectType`s declare `implements` and optional `property_mappings`. Queries default `include_writeback=true` to automatically overlay edits from `writeback_table`s onto backing DuckDB tables (including derived `formula` properties) without mutating source tables. Sensitive properties (`sensitive=true`) are redacted as `***REDACTED***` unless `actor_role` is authorized.
 * **Multi-Hop, Symmetric & Transitive Traversal**: Invoke `ontology_traverse_links` to traverse along relation links across entities (e.g. `Customer -> Orders -> Products`). Pass `link_path` and `max_hops`. Reflexive links support `is_symmetric=true` (bidirectional matching) and `is_transitive=true` (pass `include_transitive=true` for full transitive closure with `_hop_distance`). The result includes `path`, `hop_counts`, `hop_details`, and `truncated`. Object queries include `matched_count` for the filtered total. MANY_TO_MANY uses the junction table. `ontology_entity_graph` returns `nodes`, `edges`, `broken_edges`, and `interfaces`.
-* **Execute Actions, Preconditions & Functions on Objects**: Invoke `ontology_execute_action` to trigger atomic business operations (`WEBHOOK`, `SQL_MUTATION`, `REVERSE_ETL_SYNC`, `FUNCTION`). Actions support polymorphic `target_interface`, parameter value constraints (`min_value`, `max_value`, `allowed_values`, `regex_pattern`), RBAC `allowed_roles`, and closed-world `preconditions` (`ActionPrecondition` SQL predicates verified against target state before execution). Failed preconditions or unauthorized roles fail-closed and record an immutable `ActionExecutionAudit` with `precondition_results`, `before`, `after`, and `statement_hash`. A webhook result of `FAILED` stays `FAILED` even when `simulated_payload` is present. The MCP tool defaults `dry_run=true`. Pass `dry_run=false` to write. Invoke `ontology_evaluate_function` to run registered `FunctionType`s (Functions on Objects) on an instance or filtered cohort.
+* **Execute Actions, Preconditions & Functions on Objects**: Invoke `ontology_execute_action` to trigger atomic business operations (`WEBHOOK`, `SQL_MUTATION`, `REVERSE_ETL_SYNC`, `FUNCTION`). Actions support polymorphic `target_interface`, parameter value constraints (`min_value`, `max_value`, `allowed_values`, `regex_pattern`), RBAC `allowed_roles`, and closed-world `preconditions` (`ActionPrecondition` SQL predicates verified against target state before execution). Failed preconditions or unauthorized roles fail-closed and record an immutable `ActionExecutionAudit` with `precondition_results`, `before`, `after`, and `statement_hash`. A webhook result of `FAILED` stays `FAILED` even when `simulated_payload` is present. In the shared process, MCP defaults to `dry_run=true` and REST defaults to `dry_run=false`. Set `dry_run` explicitly when switching between protocols. Invoke `ontology_evaluate_function` to run registered `FunctionType`s (Functions on Objects) on an instance or filtered cohort.
 * **Formal Ontological Commitment & Consistency Validation**: Invoke `ontology_validate_commitment` to audit live session tables against primary key uniqueness/non-null, SHACL-style property constraints (`required`, `unique`, `min_value`, `max_value`, `allowed_values`), Guarino mutual exclusion axioms (`disjoint_with`), and link cardinality.
 
 ### 3. Data Catalog, Semantic Layer & Hex-Style Context Studio

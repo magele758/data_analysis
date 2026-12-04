@@ -5,18 +5,22 @@ from app.ontology.link_type import LinkType
 from app.ontology.action_type import ActionType, FunctionType
 import logging
 import os
+import re
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from fastapi import FastAPI, HTTPException, Depends, Request, Query, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, JSONResponse
+from starlette.datastructures import MutableHeaders
+from starlette.routing import Route
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from typing import Optional
 
 from app.config import settings
 from app.logging_setup import configure_logging, set_request_id, get_request_id
-from app.security import require_api_key, validate_auth_config
+from app.security import APIKeyPrefixMiddleware, require_api_key, validate_auth_config
 from app.schemas.requests import (
     ConnectDBRequest, EDARequest, CorrelationRequest, OLAPRequest, PivotRequest,
     DriverAnalysisRequest, HypothesisTestRequest, RegressionRequest,
@@ -121,49 +125,62 @@ os.makedirs("app/web/static", exist_ok=True)
 app.mount("/static", StaticFiles(directory="app/web/static"), name="static")
 
 
-@app.middleware("http")
-async def request_context_middleware(request: Request, call_next):
-    """Assign a request id, log the outcome, and echo the id back.
+class RequestContextMiddleware:
+    """Log HTTP requests and add a request ID without wrapping body streams."""
 
-    Logs method/path/status/duration only. Never the body, query secrets, or the
-    X-API-Key value.
-    """
-    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
-    set_request_id(request_id)
-    started = time.perf_counter()
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
 
-    try:
-        response = await call_next(request)
-    except Exception:
-        duration_ms = (time.perf_counter() - started) * 1000
-        # exc_info=True gives the traceback in the log, never in the response.
-        logger.error(
-            "%s %s failed after %.2fms",
-            request.method,
-            request.url.path,
-            duration_ms,
-            exc_info=True,
-        )
-        return JSONResponse(
-            status_code=500,
-            content={
-                "status": "error",
-                "detail": "Internal server error",
-                "request_id": request_id,
-            },
-            headers={"X-Request-ID": request_id},
-        )
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-    duration_ms = (time.perf_counter() - started) * 1000
-    logger.info(
-        "%s %s -> %d in %.2fms",
-        request.method,
-        request.url.path,
-        response.status_code,
-        duration_ms,
-    )
-    response.headers["X-Request-ID"] = request_id
-    return response
+        request = Request(scope)
+        request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
+        set_request_id(request_id)
+        started = time.perf_counter()
+        response_started = False
+
+        async def send_with_request_id(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+                MutableHeaders(scope=message)["X-Request-ID"] = request_id
+                logger.info(
+                    "%s %s -> %d in %.2fms",
+                    request.method,
+                    request.url.path,
+                    message["status"],
+                    (time.perf_counter() - started) * 1000,
+                )
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_request_id)
+        except Exception:
+            if response_started:
+                raise
+            logger.error(
+                "%s %s failed after %.2fms",
+                request.method,
+                request.url.path,
+                (time.perf_counter() - started) * 1000,
+                exc_info=True,
+            )
+            response = JSONResponse(
+                status_code=500,
+                content={
+                    "status": "error",
+                    "detail": "Internal server error",
+                    "request_id": request_id,
+                },
+                headers={"X-Request-ID": request_id},
+            )
+            await response(scope, receive, send)
+
+
+app.add_middleware(RequestContextMiddleware)
 
 
 @app.exception_handler(Exception)
@@ -1265,3 +1282,44 @@ def api_replay_playbook(req: ReplayPlaybookRequest):
 def api_audit_context_health(session_id: str = "_global"):
     res = ContextHealthAuditor.audit_session_health(session_id)
     return ContextHealthResponse(**res)
+
+
+def normalize_mcp_mount_path(path: str) -> str:
+    normalized = "/" + path.strip().strip("/")
+    if not re.fullmatch(r"(?:/[A-Za-z0-9._~-]+)+", normalized) or any(
+        segment in {".", ".."} for segment in normalized.split("/")
+    ):
+        raise ValueError(f"Invalid MCP mount path: {path!r}")
+
+    for reserved in ("/api/v1", "/health", "/dashboard", "/static", "/docs", "/redoc", "/openapi.json"):
+        if (normalized == reserved or normalized.startswith(reserved + "/")
+                or reserved.startswith(normalized + "/")):
+            raise ValueError(f"MCP mount path {normalized!r} conflicts with {reserved!r}")
+    return normalized
+
+
+def mount_mcp_on_app(target_app: FastAPI, mount_path: Optional[str] = None) -> None:
+    """Register the MCP ASGI endpoint and manage it alongside the parent lifespan."""
+    path = normalize_mcp_mount_path(settings.MCP_MOUNT_PATH if mount_path is None else mount_path)
+
+    from app.mcp_server import mcp
+
+    mcp_asgi = mcp.http_app(path=path, transport="streamable-http")
+    parent_lifespan = target_app.router.lifespan_context
+
+    @asynccontextmanager
+    async def combined_lifespan(lifespan_app: FastAPI):
+        async with AsyncExitStack() as stack:
+            state = await stack.enter_async_context(parent_lifespan(lifespan_app))
+            await stack.enter_async_context(mcp_asgi.lifespan(lifespan_app))
+            yield state
+
+    target_app.add_middleware(APIKeyPrefixMiddleware, path_prefix=path)
+    # An exact ASGI route serves POST at the configured URL without a redirect
+    # and lets the rest of the FastAPI router keep handling unrelated paths.
+    target_app.router.routes.append(Route(path, mcp_asgi, name="mcp", include_in_schema=False))
+    target_app.router.lifespan_context = combined_lifespan
+
+
+if settings.MCP_MOUNT_ENABLED:
+    mount_mcp_on_app(app)
