@@ -233,19 +233,42 @@ def test_zero_holdout_forecast_does_not_report_zero_mape(con):
     assert "all zero" in result["holdout"]["caveat"].lower()
 
 
-def test_convergence_warning_is_written_to_caveats(con, monkeypatch):
+class _Proxy:
+    """Real fit result whose mle_retvals is overridden per fit."""
+
+    def __init__(self, real, converged):
+        self._real = real
+        self.mle_retvals = {"converged": converged}
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _wrapped_arima(converged_for, seen=None, barrier=None):
+    """ARIMA stand-in. converged_for(endog, order) decides the converged flag."""
+
     class Wrapped:
         def __init__(self, endog, order=None, *args, **kwargs):
+            self._endog = np.asarray(endog, dtype=float)
+            self._order = tuple(order)
             self._model = RealARIMA(endog, order=order, *args, **kwargs)
 
         def fit(self, *args, **kwargs):
-            warnings.warn(
-                "Maximum Likelihood optimization failed to converge.",
-                ConvergenceWarning,
-            )
-            return self._model.fit(*args, **kwargs)
+            if seen is not None:
+                seen.append(dict(kwargs))
+            if barrier is not None:
+                barrier.wait(timeout=10)
+            flag = converged_for(self._endog, self._order)
+            if not flag:
+                warnings.warn("Maximum Likelihood optimization failed to converge.", ConvergenceWarning)
+            return _Proxy(self._model.fit(*args, **kwargs), flag)
 
-    monkeypatch.setattr(ts, "ARIMA", Wrapped)
+    return Wrapped
+
+
+def test_convergence_warning_is_written_to_caveats(con, monkeypatch):
+    seen = []
+    monkeypatch.setattr(ts, "ARIMA", _wrapped_arima(lambda *_: False, seen))
     rows = [(index + 1, float(index + 2)) for index in range(18)]
     _insert_index(con, "p2a_warn", rows)
     result = run_timeseries_forecast(SID, "p2a_warn", "day", "sales", horizon=2, order="fixed")
@@ -253,6 +276,287 @@ def test_convergence_warning_is_written_to_caveats(con, monkeypatch):
     assert "ConvergenceWarning" in text
     assert "converge" in text.lower()
     assert result["order_selection"]["candidates"][0]["converged"] is False
+    assert seen and all(call["method_kwargs"]["maxiter"] == 50 for call in seen)
+
+
+def test_auto_unconverged_is_written_to_caveats(con, monkeypatch):
+    monkeypatch.setattr(ts, "ARIMA", _wrapped_arima(lambda *_: False))
+    _insert_index(con, "p2a_warn_auto", [(index + 1, 10.0 + index + (index % 3)) for index in range(24)])
+    result = run_timeseries_forecast(
+        SID, "p2a_warn_auto", "day", "sales", horizon=2, order="auto"
+    )
+    selection = result["order_selection"]
+    assert not any(row["converged"] for row in selection["candidates"])
+    text = " ".join(result["evidence"]["caveats"])
+    assert "ConvergenceWarning" in text
+    assert "converge" in text.lower()
+    assert result["selected_order"] in [row["order"] for row in selection["candidates"]]
+
+
+def test_convergence_flags_do_not_cross_threads(monkeypatch):
+    """Two overlapping fits: the unconverged one must not mark the converged one."""
+    import threading
+
+    barrier = threading.Barrier(2)
+    short = np.cumsum(np.random.default_rng(3).normal(size=30))
+    long = np.cumsum(np.random.default_rng(4).normal(size=31))
+    monkeypatch.setattr(
+        ts, "ARIMA", _wrapped_arima(lambda endog, _order: len(endog) != 30, barrier=barrier)
+    )
+    out = {}
+
+    def work(name, series):
+        for _ in range(3):
+            out.setdefault(name, []).append(ts._fit_arima(series, (1, 1, 1)))
+
+    threads = [
+        threading.Thread(target=work, args=("a", short)),
+        threading.Thread(target=work, args=("b", long)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert len(out["a"]) == len(out["b"]) == 3
+    assert all(item[2] is False and item[3] for item in out["a"])
+    assert all(item[2] is True and item[3] == [] for item in out["b"])
+
+
+def test_weekly_off_grid_observation_is_kept_and_reported_irregular(con):
+    start = pd.Timestamp("2024-01-03")
+    days = [start + pd.Timedelta(days=7 * index) for index in range(20)]
+    days[6] = days[6] + pd.Timedelta(days=1)
+    values = [float(index + 3) for index in range(20)]
+    values[6] = 1006.0
+    frame = pd.DataFrame({"week": days, "val": values})
+    for policy in ("zero", "interpolate", "error"):
+        spined, report = _calendar_spine(frame, "week", gap_policy=policy)
+        assert report["status"] == "irregular"
+        assert report["off_grid_points"] == 1
+        assert report["missing_periods"] is None or report["missing_periods"] >= 0
+        assert list(spined) == values
+        assert 1006.0 in spined
+
+    several = days[:]
+    several[10] = several[10] + pd.Timedelta(days=1)
+    several[12] = several[12] + pd.Timedelta(days=1)
+    spined, report = _calendar_spine(pd.DataFrame({"week": several, "val": values}), "week")
+    assert report["status"] == "irregular"
+    assert report["off_grid_points"] >= 2
+    assert report["missing_periods"] is None or report["missing_periods"] >= 0
+    assert len(spined) == len(values)
+
+    _insert(con, "p2a_weeks_off", [(day.date().isoformat(), value) for day, value in zip(days, values)])
+    result = run_timeseries_forecast(SID, "p2a_weeks_off", "day", "sales", horizon=2)
+    assert result["calendar"]["status"] == "irregular"
+    assert result["evidence"]["rows_used"] == 20
+    assert 1006.0 in [row["value"] for row in result["historical_preview"]]
+    assert "off the week grid" in " ".join(result["evidence"]["caveats"])
+
+
+def test_auto_budget_exhausted_records_selected_order_in_candidates(monkeypatch):
+    series = np.cumsum(np.random.default_rng(8).normal(size=40))
+    ticks = {"n": 0}
+
+    def clock():
+        ticks["n"] += 1
+        return 0.0 if ticks["n"] == 1 else 100.0
+
+    monkeypatch.setattr(ts, "_now", clock)
+    fitted, selection, notes = ts._select_arima_order(series, "auto")
+    assert fitted is not None
+    assert selection["budget_exhausted"] is True
+    assert selection["selected_order"] == [1, 1, 1]
+    orders = [row["order"] for row in selection["candidates"]]
+    assert selection["selected_order"] in orders
+    assert selection["candidates"][-1].get("fallback") is True
+    assert len(selection["candidates"]) == 1
+    assert "budget" in " ".join(notes).lower()
+
+    ticks["n"] = 0
+
+    def partial():
+        ticks["n"] += 1
+        return 0.0 if ticks["n"] <= 4 else 100.0
+
+    monkeypatch.setattr(ts, "_now", partial)
+    _fitted, selection, _notes = ts._select_arima_order(series, "auto")
+    assert selection["budget_exhausted"] is True
+    assert 1 <= len(selection["candidates"]) < len(ts._ARIMA_GRID)
+    assert selection["selected_order"] in [row["order"] for row in selection["candidates"]]
+
+
+def test_auto_budget_exhausted_surfaces_in_forecast(con, monkeypatch):
+    monkeypatch.setattr(ts, "_now", iter([0.0] + [100.0] * 1000).__next__)
+    _insert_index(con, "p2a_budget", [(index + 1, 10.0 + index + (index % 4)) for index in range(30)])
+    result = run_timeseries_forecast(SID, "p2a_budget", "day", "sales", horizon=2, order="auto")
+    selection = result["order_selection"]
+    assert selection["budget_exhausted"] is True
+    assert result["selected_order"] in [row["order"] for row in selection["candidates"]]
+    assert "budget" in " ".join(result["evidence"]["caveats"]).lower()
+
+
+def _holdout_spy(monkeypatch):
+    fits = []
+    real = ts._fit_arima
+
+    def spy(series, order):
+        fits.append(np.array(series, dtype=float))
+        return real(series, order)
+
+    monkeypatch.setattr(ts, "_fit_arima", spy)
+    return fits
+
+
+def _gap_series(first_test_value):
+    """40 spine points; the last training point (index 31) is a gap next to the holdout."""
+    raw = np.array([10.0 + index + (index % 3) for index in range(40)])
+    raw[31] = np.nan
+    raw[32] = first_test_value
+    return raw
+
+
+def test_holdout_interpolate_does_not_leak_future_values(monkeypatch):
+    fits = _holdout_spy(monkeypatch)
+    results = []
+    trains = []
+    for value in (101.0, 9999.0):
+        del fits[:]
+        raw = _gap_series(value)
+        filled = np.nan_to_num(raw, nan=0.0)
+        results.append(
+            _holdout_comparison(filled, "arima", 7, raw_vals=raw, gap_policy="interpolate")
+        )
+        trains.append(fits[0])
+    assert np.array_equal(trains[0], trains[1])
+    assert len(trains[0]) == 32
+    assert trains[0][31] == pytest.approx(trains[0][30])
+    assert trains[0][31] < 50
+    assert results[0]["status"] == "ok"
+    assert results[0]["naive_mape"] is not None
+
+
+def test_holdout_interpolate_scores_only_observed_points():
+    raw = np.array([10.0 + index for index in range(40)])
+    raw[32:] = np.nan
+    result = _holdout_comparison(
+        np.nan_to_num(raw, nan=0.0), "arima", 7, raw_vals=raw, gap_policy="interpolate"
+    )
+    assert result["status"] == "ok"
+    assert result["model_mape"] is None
+    assert result["naive_mape"] is None
+    assert result["beats_naive"] is None
+    assert "no observed values" in result["caveat"]
+
+
+def test_holdout_zero_policy_keeps_zero_fill_training():
+    raw = np.array([10.0 + index for index in range(40)])
+    raw[20] = np.nan
+    result = _holdout_comparison(np.nan_to_num(raw, nan=0.0), "arima", 7, raw_vals=raw, gap_policy="zero")
+    assert result["status"] == "ok"
+    assert result["holdout_selected_order"] == [1, 1, 1]
+
+
+def test_holdout_auto_selects_order_on_training_window_only(monkeypatch):
+    rng = np.random.default_rng(5)
+    vals = np.cumsum(rng.normal(size=60))
+    hold = len(vals) // 5
+    train = vals[:-hold]
+    expected = ts._select_arima_order(train, "auto")[1]["selected_order"]
+
+    fits = _holdout_spy(monkeypatch)
+    result = _holdout_comparison(vals, "arima", None, order_mode="auto")
+    assert result["status"] == "ok"
+    assert result["holdout_selected_order"] == expected
+    assert fits
+    assert all(len(series) == len(train) for series in fits)
+    assert all(np.array_equal(series, train) for series in fits)
+
+
+def test_forecast_auto_reports_holdout_selected_order(con):
+    rng = np.random.default_rng(6)
+    walk = np.cumsum(rng.normal(size=50)) + 100.0
+    _insert_index(con, "p2a_holdout_auto", [(index + 1, value) for index, value in enumerate(walk)])
+    result = run_timeseries_forecast(
+        SID, "p2a_holdout_auto", "day", "sales", horizon=2, order="auto"
+    )
+    holdout = result["holdout"]
+    assert holdout["status"] == "ok"
+    assert isinstance(holdout["holdout_selected_order"], list)
+    assert len(holdout["holdout_selected_order"]) == 3
+    assert "training window only" in holdout["caveat"]
+
+
+def _mcp_tool_schema():
+    import asyncio
+
+    from fastmcp import Client
+
+    from app.mcp_server import mcp
+
+    async def go():
+        async with Client(mcp) as client:
+            return {tool.name: tool for tool in await client.list_tools()}
+
+    return asyncio.run(go())["timeseries_forecast"].inputSchema
+
+
+def test_mcp_schema_exposes_order_and_gap_policy_enums():
+    props = _mcp_tool_schema()["properties"]
+
+    def enum_of(prop):
+        found = prop.get("enum")
+        if found is None:
+            for branch in prop.get("anyOf", []):
+                found = branch.get("enum", found)
+        return found
+
+    assert enum_of(props["order"]) == ["fixed", "auto"]
+    assert enum_of(props["gap_policy"]) == ["zero", "interpolate", "error"]
+    assert props["order"].get("default") == "fixed"
+    assert props["gap_policy"].get("default") == "zero"
+
+
+def test_non_default_args_match_across_engine_rest_and_mcp(con, monkeypatch):
+    days = pd.date_range("2024-06-01", periods=40, freq="D")
+    rows = [
+        (day.date().isoformat(), 50.0 + index * 2 + (index % 5))
+        for index, day in enumerate(days)
+        if index not in (10, 25)
+    ]
+    _insert(con, "p2a_nondefault", rows)
+    direct = run_timeseries_forecast(
+        SID, "p2a_nondefault", "day", "sales", horizon=3, order="auto", gap_policy="interpolate"
+    )
+    assert direct["calendar"]["gap_policy"] == "interpolate"
+    assert direct["calendar"]["missing_periods"] == 2
+    assert direct["order_selection"]["mode"] == "auto"
+
+    client = _rest_client(monkeypatch)
+    response = client.post("/api/v1/tools/timeseries", json={
+        "session_id": SID,
+        "dataset_name": "p2a_nondefault",
+        "time_col": "day",
+        "value_col": "sales",
+        "horizon": 3,
+        "model_type": "arima",
+        "order": "auto",
+        "gap_policy": "interpolate",
+    })
+    assert response.status_code == 200
+    rest = response.json()["statistics"]
+    mcp_body = json.loads(timeseries_forecast(
+        SID, "p2a_nondefault", "day", "sales", 3, "arima", order="auto", gap_policy="interpolate"
+    ))["forecast"]
+    for other in (rest, mcp_body):
+        assert other["selected_order"] == direct["selected_order"]
+        assert other["forecasts"] == direct["forecasts"]
+        assert other["calendar"] == direct["calendar"]
+        assert other["holdout"] == direct["holdout"]
+        assert other["order_selection"]["mode"] == "auto"
+        assert [r["order"] for r in other["order_selection"]["candidates"]] == [
+            r["order"] for r in direct["order_selection"]["candidates"]
+        ]
 
 
 def test_fixed_defaults_match_across_engine_rest_and_mcp(con, monkeypatch):

@@ -1,10 +1,8 @@
 from typing import Dict, Any, List, Optional, Tuple
 import time
-import warnings
 
 import numpy as np
 import pandas as pd
-from statsmodels.tools.sm_exceptions import ConvergenceWarning
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.arima.model import ARIMA
 from app.cluster.session_manager import SessionManager
@@ -15,6 +13,7 @@ _ORDER_MODES = {"fixed", "auto"}
 _GAP_POLICIES = {"zero", "interpolate", "error"}
 _FIXED_ORDER = (1, 1, 1)
 _ORDER_BUDGET_S = 5.0
+_FIT_MAXITER = 50
 _ARIMA_GRID = tuple(
     (p, d, q)
     for p in (0, 1, 2)
@@ -22,6 +21,10 @@ _ARIMA_GRID = tuple(
     for q in (0, 1, 2)
     if (p, d, q) != (0, 0, 0)
 )
+
+
+def _now() -> float:
+    return time.monotonic()
 
 
 def run_timeseries_forecast(
@@ -56,7 +59,7 @@ def run_timeseries_forecast(
     ORDER BY 1 ASC
     """
     df = con.execute(sql).df()
-    vals, calendar = _calendar_spine(df, time_col, gap_policy)
+    vals, raw_vals, calendar = _calendar_spine_full(df, time_col, gap_policy)
     rows_scanned = int(con.execute(f"SELECT COUNT(*) FROM {safe_table_ref(dataset_name)}").fetchone()[0])
 
     if len(vals) < 10:
@@ -69,6 +72,7 @@ def run_timeseries_forecast(
         "selected_order": None,
         "selected_aic": None,
         "candidates": [],
+        "budget_exhausted": False,
     }
     selection_notes: List[str] = []
     if model_type.lower() == "arima":
@@ -87,6 +91,10 @@ def run_timeseries_forecast(
             })
     else:
         model = ExponentialSmoothing(vals, trend="add").fit()
+        if not _mle_converged(model):
+            selection_notes.append(
+                "ConvergenceWarning: Holt exponential smoothing optimizer reports converged=false."
+            )
         preds = model.forecast(horizon)
         std_err = np.std(model.resid)
         for h in range(horizon):
@@ -101,13 +109,21 @@ def run_timeseries_forecast(
                 "order=auto applies only to ARIMA; this model ignores order selection."
             )
 
-    holdout_order = tuple(selected_order) if selected_order else _FIXED_ORDER
     holdout = _holdout_comparison(
-        vals, model_type, calendar.get("seasonal_period"), selected_order=holdout_order
+        vals,
+        model_type,
+        calendar.get("seasonal_period"),
+        order_mode=order,
+        raw_vals=raw_vals,
+        gap_policy=gap_policy,
     )
+    if holdout.get("holdout_budget_exhausted"):
+        selection_notes.append(
+            "Holdout order search on the training window stopped early because the time budget was exhausted."
+        )
     if order == "auto" and model_type.lower() == "arima":
         caveats = [
-            "The published forecast is fit on the series passed to the model. ARIMA order was chosen by bounded AIC search, compared with a naive baseline on a trailing holdout.",
+            "The published forecast is fit on the series passed to the model. ARIMA order was chosen by bounded AIC search on the full series. The holdout re-selects the order on its training window only, then compares with a naive baseline.",
         ]
     else:
         caveats = [
@@ -129,6 +145,10 @@ def run_timeseries_forecast(
             caveats.append(
                 f"Calendar has no missing {step} periods; gap_policy=error did not fill gaps."
             )
+    elif calendar.get("off_grid_points"):
+        caveats.append(
+            f"{calendar['off_grid_points']} observation(s) fall off the {calendar.get('step')} grid, so no spine was built and every observation was kept as observed. Gaps were not counted."
+        )
     else:
         caveats.append("Time column is not a regular calendar. Gaps were not counted and no calendar spine was built.")
     if holdout.get("beats_naive") is False:
@@ -159,11 +179,20 @@ def run_timeseries_forecast(
 
 
 def _calendar_spine(df, time_col: str, gap_policy: str = "zero"):
-    """Return model values and a calendar report.
+    """Return model values and a calendar report."""
+    vals, _raw, report = _calendar_spine_full(df, time_col, gap_policy)
+    return vals, report
+
+
+def _calendar_spine_full(df, time_col: str, gap_policy: str = "zero"):
+    """Return ``(model_values, raw_spine, report)``.
 
     Numeric time keys stay as observed. Date-like keys are laid on a daily,
     weekly, or monthly spine. ``gap_policy`` decides how missing buckets are
-    treated. ``zero`` keeps the historical fill-with-zero behavior.
+    treated in ``model_values``. ``raw_spine`` keeps gaps as NaN so holdout
+    scoring never sees values filled from the future. Observations that miss
+    the grid are never dropped: the series stays as observed and the report is
+    ``irregular``.
     """
     if gap_policy not in _GAP_POLICIES:
         raise ValueError(
@@ -173,16 +202,16 @@ def _calendar_spine(df, time_col: str, gap_policy: str = "zero"):
     report = {"status": "not_a_date", "missing_periods": None, "seasonal_period": None, "step": None}
     series = df[time_col]
     if pd.api.types.is_numeric_dtype(series):
-        return observed, report
+        return observed, observed, report
     parsed = pd.to_datetime(series, errors="coerce")
     if parsed.isna().mean() > 0.2:
-        return observed, report
+        return observed, observed, report
     frame = pd.DataFrame({"t": parsed, "v": observed}).dropna(subset=["t"])
     if len(frame) < 3:
-        return observed, report
+        return observed, observed, report
     deltas = frame["t"].sort_values().diff().dt.total_seconds().dropna()
     if deltas.empty:
-        return observed, report
+        return observed, observed, report
     med = float(deltas.median())
     day = 86400.0
     if 0.8 * day <= med <= 1.5 * day:
@@ -194,7 +223,7 @@ def _calendar_spine(df, time_col: str, gap_policy: str = "zero"):
     else:
         report["status"] = "irregular"
         report["median_step_seconds"] = round(med, 1)
-        return observed, report
+        return observed, observed, report
     if step == "month":
         frame["key"] = frame["t"].dt.to_period("M")
         full = pd.period_range(frame["key"].min(), frame["key"].max(), freq="M")
@@ -206,15 +235,23 @@ def _calendar_spine(df, time_col: str, gap_policy: str = "zero"):
         frame["key"] = frame["t"].dt.normalize()
         full = pd.date_range(frame["key"].min(), frame["key"].max(), freq="D")
     grouped = frame.groupby("key")["v"].sum()
-    missing = int(len(full) - frame["key"].nunique())
+    off_grid = ~grouped.index.isin(full)
+    if off_grid.any():
+        report["status"] = "irregular"
+        report["step"] = step
+        report["off_grid_points"] = int(off_grid.sum())
+        report["off_grid_examples"] = [str(key) for key in grouped.index[off_grid][:5]]
+        return observed, observed, report
+    missing = int(len(full) - len(grouped))
     if gap_policy == "error" and missing > 0:
         raise ValueError(
             f"Calendar has {missing} missing {step} periods; gap_policy=error refuses gap filling."
         )
+    raw_spined = grouped.reindex(full)
     if gap_policy == "interpolate":
-        spined = grouped.reindex(full).interpolate(method="linear")
+        spined = raw_spined.interpolate(method="linear")
     else:
-        spined = grouped.reindex(full, fill_value=0.0)
+        spined = raw_spined.fillna(0.0)
     report = {
         "status": "ok",
         "missing_periods": missing,
@@ -223,40 +260,62 @@ def _calendar_spine(df, time_col: str, gap_policy: str = "zero"):
         "spine_points": int(len(spined)),
         "gap_policy": gap_policy,
     }
-    return np.asarray(spined.values, dtype=float), report
+    return (
+        np.asarray(spined.values, dtype=float),
+        np.asarray(raw_spined.values, dtype=float),
+        report,
+    )
 
 
-def _candidate(order: Tuple[int, int, int], aic: Optional[float], converged: bool) -> Dict[str, Any]:
-    return {
+def _candidate(
+    order: Tuple[int, int, int],
+    aic: Optional[float],
+    converged: bool,
+    fallback: bool = False,
+) -> Dict[str, Any]:
+    row = {
         "order": [int(order[0]), int(order[1]), int(order[2])],
         "aic": None if aic is None else float(aic),
         "converged": bool(converged),
     }
+    if fallback:
+        row["fallback"] = True
+    return row
+
+
+def _mle_converged(fitted) -> bool:
+    """Read convergence from the fit result itself, never from global warning state."""
+    mle = getattr(fitted, "mle_retvals", None)
+    if mle is None:
+        return True
+    if hasattr(mle, "get"):
+        flag = mle.get("converged")
+        if flag is None:
+            flag = mle.get("success")
+        return True if flag is None else bool(flag)
+    flag = getattr(mle, "converged", getattr(mle, "success", None))
+    return True if flag is None else bool(flag)
 
 
 def _fit_arima(series, order: Tuple[int, int, int]):
-    """Fit one ARIMA order. Convergence warnings are returned, not dropped."""
+    """Fit one bounded ARIMA order.
+
+    Convergence is read from the per-fit ``mle_retvals`` attribute, so
+    concurrent fits in other threads cannot leak warnings into this result.
+    """
     notes: List[str] = []
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", ConvergenceWarning)
-        warnings.simplefilter("always", UserWarning)
-        try:
-            fitted = ARIMA(np.asarray(series, dtype=float), order=tuple(order)).fit()
-        except Exception as exc:
-            notes.append(f"{type(exc).__name__}: {exc}")
-            return None, None, False, notes
-        for item in caught:
-            name = getattr(item.category, "__name__", "Warning")
-            notes.append(f"{name}: {item.message}")
-    converged = True
-    for note in notes:
-        lowered = note.lower()
-        if "convergencewarning" in lowered or "converg" in lowered:
-            converged = False
-    mle = getattr(fitted, "mle_retvals", None)
-    if isinstance(mle, dict) and mle.get("converged") is False:
-        converged = False
-        notes.append("ConvergenceWarning: mle_retvals reports converged=false")
+    try:
+        fitted = ARIMA(np.asarray(series, dtype=float), order=tuple(order)).fit(
+            method_kwargs={"maxiter": _FIT_MAXITER}
+        )
+    except Exception as exc:
+        notes.append(f"{type(exc).__name__}: {exc}")
+        return None, None, False, notes
+    converged = _mle_converged(fitted)
+    if not converged:
+        notes.append(
+            f"ConvergenceWarning: mle_retvals reports converged=false (maxiter={_FIT_MAXITER})"
+        )
     aic_value: Optional[float]
     try:
         aic_value = float(fitted.aic)
@@ -267,7 +326,7 @@ def _fit_arima(series, order: Tuple[int, int, int]):
     return fitted, aic_value, converged, notes
 
 
-def _select_arima_order(series, mode: str):
+def _select_arima_order(series, mode: str, budget_s: float = _ORDER_BUDGET_S):
     notes: List[str] = []
     if mode == "fixed":
         fitted, aic, converged, fit_notes = _fit_arima(series, _FIXED_ORDER)
@@ -282,6 +341,7 @@ def _select_arima_order(series, mode: str):
             "selected_order": chosen["order"],
             "selected_aic": chosen["aic"],
             "candidates": [chosen],
+            "budget_exhausted": False,
         }
         notes.append(
             "Order selection mode=fixed considered 1 candidate and selected [1, 1, 1]."
@@ -290,11 +350,11 @@ def _select_arima_order(series, mode: str):
 
     fitted_by_order = {}
     candidates: List[Dict[str, Any]] = []
-    started = time.perf_counter()
-    truncated = False
+    deadline = _now() + budget_s
+    budget_exhausted = False
     for spec in _ARIMA_GRID:
-        if candidates and (time.perf_counter() - started) >= _ORDER_BUDGET_S:
-            truncated = True
+        if _now() >= deadline:
+            budget_exhausted = True
             break
         fitted, aic, converged, fit_notes = _fit_arima(series, spec)
         fitted_by_order[spec] = fitted
@@ -304,29 +364,48 @@ def _select_arima_order(series, mode: str):
     finite_any = [row for row in candidates if row["aic"] is not None]
     if finite_converged:
         chosen = min(finite_converged, key=lambda row: (row["aic"], row["order"]))
+        fitted = fitted_by_order[tuple(chosen["order"])]
     elif finite_any:
         chosen = min(finite_any, key=lambda row: (row["aic"], row["order"]))
+        fitted = fitted_by_order[tuple(chosen["order"])]
         notes.append(
             "No ARIMA candidate both converged and had a finite AIC; selected the lowest finite AIC anyway."
         )
     else:
-        chosen = _candidate(_FIXED_ORDER, None, False)
-        notes.append(
-            "Every ARIMA candidate failed to produce a finite AIC; falling back to order [1, 1, 1]."
+        # One bounded fallback fit. It is recorded in candidates so that
+        # selected_order always matches a candidate row.
+        fitted = fitted_by_order.get(_FIXED_ORDER)
+        existing = next(
+            (row for row in candidates if tuple(row["order"]) == _FIXED_ORDER), None
         )
-    selected = tuple(chosen["order"])
-    fitted = fitted_by_order.get(selected)
-    if fitted is None:
-        fitted, aic, converged, fit_notes = _fit_arima(series, selected)
-        notes.extend(_convergence_notes(selected, fit_notes))
-        if fitted is None:
-            raise ValueError(
-                f"ARIMA order {list(selected)} failed to fit: " + "; ".join(fit_notes)
-            )
-        chosen = _candidate(selected, aic, converged)
-    if truncated:
+        if existing is not None:
+            if fitted is None:
+                raise ValueError(
+                    "Every ARIMA candidate failed to fit, including the (1, 1, 1) fallback."
+                )
+            existing["fallback"] = True
+            chosen = existing
+        else:
+            fitted, aic, converged, fit_notes = _fit_arima(series, _FIXED_ORDER)
+            notes.extend(_convergence_notes(_FIXED_ORDER, fit_notes))
+            if fitted is None:
+                raise ValueError(
+                    "ARIMA order search found no usable candidate and the bounded (1, 1, 1) fallback failed: "
+                    + "; ".join(fit_notes)
+                )
+            chosen = _candidate(_FIXED_ORDER, aic, converged, fallback=True)
+            candidates.append(chosen)
+        reason = (
+            "the time budget was exhausted before any candidate finished"
+            if budget_exhausted
+            else "no candidate produced a finite AIC"
+        )
         notes.append(
-            f"ARIMA order search stopped after {len(candidates)} of {len(_ARIMA_GRID)} candidates because the {_ORDER_BUDGET_S:.1f}s budget was exhausted."
+            f"Fell back to order [1, 1, 1] because {reason}; the fallback is recorded in candidates."
+        )
+    if budget_exhausted:
+        notes.append(
+            f"ARIMA order search stopped after {len(candidates)} of {len(_ARIMA_GRID)} candidates because the {budget_s:.1f}s budget was exhausted (budget_exhausted=true)."
         )
     failed = sum(1 for row in candidates if not row["converged"])
     if failed:
@@ -341,6 +420,7 @@ def _select_arima_order(series, mode: str):
         "selected_order": chosen["order"],
         "selected_aic": chosen["aic"],
         "candidates": candidates,
+        "budget_exhausted": bool(budget_exhausted),
     }
     return fitted, selection, notes
 
@@ -376,51 +456,92 @@ def _holdout_comparison(
     model_type: str,
     seasonal_period: Optional[int],
     selected_order: Tuple[int, int, int] = _FIXED_ORDER,
+    order_mode: str = "fixed",
+    raw_vals=None,
+    gap_policy: str = "zero",
 ) -> Dict[str, Any]:
-    """Score the model on a trailing holdout against last-value and seasonal naive forecasts."""
-    hold = max(1, len(vals) // 5)
-    if len(vals) - hold < 10:
+    """Score the model on a trailing holdout against last-value and seasonal naive forecasts.
+
+    The split happens on the raw spine (gaps as NaN) before any gap filling, and
+    ``order_mode='auto'`` re-selects the ARIMA order on the training window
+    only. Nothing from the holdout reaches training.
+    """
+    vals = np.asarray(vals, dtype=float)
+    raw = vals if raw_vals is None else np.asarray(raw_vals, dtype=float)
+    hold = max(1, len(raw) // 5)
+    if len(raw) - hold < 10:
         return {"status": "skipped", "reason": "Not enough history to hold out and refit."}
-    train, test = vals[:-hold], vals[-hold:]
+    raw_train, raw_test = raw[:-hold], raw[-hold:]
+    if gap_policy == "interpolate":
+        train = np.asarray(
+            pd.Series(raw_train).interpolate(method="linear").ffill().bfill().values,
+            dtype=float,
+        )
+        observed = ~np.isnan(raw_test)
+    else:
+        train = np.nan_to_num(raw_train, nan=0.0)
+        observed = np.ones(hold, dtype=bool)
+    test = np.nan_to_num(raw_test, nan=0.0)
     naive = np.repeat(train[-1], hold)
+    holdout_order: Optional[List[int]] = None
+    holdout_budget_exhausted = False
     try:
         if model_type.lower() == "arima":
-            fitted, _aic, _converged, fit_notes = _fit_arima(train, tuple(selected_order))
-            if fitted is None:
-                return {"status": "failed", "reason": "; ".join(fit_notes)}
+            if order_mode == "auto":
+                fitted, selection, _notes = _select_arima_order(train, "auto")
+                holdout_order = selection["selected_order"]
+                holdout_budget_exhausted = bool(selection.get("budget_exhausted"))
+            else:
+                fitted, _aic, _converged, fit_notes = _fit_arima(train, tuple(selected_order))
+                holdout_order = [int(part) for part in selected_order]
+                if fitted is None:
+                    return {"status": "failed", "reason": "; ".join(fit_notes)}
             pred = np.asarray(fitted.forecast(hold), dtype=float)
         else:
             fitted = ExponentialSmoothing(train, trend="add").fit()
             pred = np.asarray(fitted.forecast(hold), dtype=float)
     except Exception as exc:
         return {"status": "failed", "reason": str(exc)}
-    model_mape = _mape(test, pred)
-    naive_mape = _mape(test, naive)
-    seasonal_mape = None
-    beats_seasonal = None
+    seasonal = None
     if seasonal_period and 1 < seasonal_period <= len(train):
         seasonal = np.array([
             train[len(train) - seasonal_period + (i % seasonal_period)]
             for i in range(hold)
         ], dtype=float)
-        seasonal_mape = _mape(test, seasonal)
-        if model_mape is None or seasonal_mape is None:
-            beats_seasonal = None
-        else:
-            beats_seasonal = bool(model_mape < seasonal_mape)
-    caveat = "The returned forecast is fit on the full series. MAPE is from a trailing holdout."
-    if model_mape is None or naive_mape is None:
+    n_observed = int(observed.sum())
+    test_o = test[observed]
+    model_mape = _mape(test_o, pred[observed])
+    naive_mape = _mape(test_o, naive[observed])
+    seasonal_mape = None if seasonal is None else _mape(test_o, seasonal[observed])
+    beats_seasonal = None
+    if seasonal is not None and model_mape is not None and seasonal_mape is not None:
+        beats_seasonal = bool(model_mape < seasonal_mape)
+    caveat = (
+        "The returned forecast is fit on the full series. MAPE is from a trailing holdout "
+        "scored out of sample: the training window never sees holdout values."
+    )
+    if order_mode == "auto" and model_type.lower() == "arima":
+        caveat += f" The holdout order {holdout_order} was re-selected on the training window only."
+    if n_observed == 0:
+        beats_naive = None
+        caveat += " The holdout has no observed values, so MAPE is undefined."
+    elif model_mape is None or naive_mape is None:
         beats_naive = None
         caveat += " Holdout actual values are all zero, so MAPE is undefined."
     else:
         beats_naive = bool(model_mape < naive_mape)
         if model_mape >= naive_mape:
             caveat += " The model does not beat the last-value naive forecast on this holdout."
+    if n_observed < hold and n_observed > 0:
+        caveat += f" MAPE uses only the {n_observed} of {hold} holdout points that were observed."
     if beats_seasonal is False:
         caveat += " The model does not beat the seasonal naive forecast on this holdout."
     return {
         "status": "ok",
         "holdout_points": int(hold),
+        "holdout_observed_points": n_observed,
+        "holdout_selected_order": holdout_order,
+        "holdout_budget_exhausted": holdout_budget_exhausted,
         "model_mape": _round_mape(model_mape),
         "naive_mape": _round_mape(naive_mape),
         "seasonal_naive_mape": _round_mape(seasonal_mape),

@@ -119,9 +119,10 @@ DATA_AGENT_MCP_TRANSPORT=streamable-http .venv/bin/python -m app.mcp_server
 
 ### 时序预测算子 (`timeseries_forecast`)
 * **入口**：MCP `timeseries_forecast`；REST `POST /api/v1/tools/timeseries`。默认 `order=fixed`、`gap_policy=zero`，旧调用不传这两个字段时行为与以前一致。`evidence.method` 在固定阶 ARIMA 下仍是 `arima`。
-* **阶数**：`fixed` 拟合 ARIMA(1,1,1)，`selected_order` 为 `[1,1,1]`。`auto` 在 `p∈{0,1,2}`、`d∈{0,1}`、`q∈{0,1,2}` 且排除 `(0,0,0)` 的 17 个候选上按 AIC 选阶，优先已收敛且 AIC 有限的模型；5 秒预算用尽就停止并在 `evidence.caveats` 说明截断。全部失败时回退 `(1,1,1)` 并写明原因。`statsmodels` 的 ConvergenceWarning 与拟合失败写入候选的 `converged` 和 caveats，不静默丢弃。返回 `selected_order` 与 `order_selection`（`mode`、`selected_order`、`selected_aic`、`candidates`）。非 ARIMA（指数平滑）的 `selected_order` 为 null。
-* **日历**：按相邻时间中位数识别日（0.8–1.5 天，季节周期 7）、周（6–8 天，季节周期 52）和月（27–32 天，季节周期 12）。周频用首个观测日的星期做 `7D` 网格，避免周一/周日锚点错位。
+* **阶数**：`fixed` 拟合 ARIMA(1,1,1)，`selected_order` 为 `[1,1,1]`。`auto` 在 `p∈{0,1,2}`、`d∈{0,1}`、`q∈{0,1,2}` 且排除 `(0,0,0)` 的 17 个候选上按 AIC 选阶，优先已收敛且 AIC 有限的模型；5 秒预算在每次拟合前检查（`time.monotonic()`），单次拟合限 `maxiter=50`，预算用尽就停止，`order_selection.budget_exhausted=true` 并在 `evidence.caveats` 说明截断。没有可用候选时只做一次有界的 `(1,1,1)` 回退拟合，并作为 `fallback: true` 的候选记入 `candidates`，`selected_order` 始终出现在 `candidates` 中；连回退也失败则抛 ValueError。收敛状态取自每次拟合结果自身的 `mle_retvals`，不依赖全局 `warnings`，多线程并发不会串扰；未收敛与拟合失败写入候选的 `converged` 和 caveats，不静默丢弃。返回 `selected_order` 与 `order_selection`（`mode`、`selected_order`、`selected_aic`、`candidates`）。非 ARIMA（指数平滑）的 `selected_order` 为 null。
+* **日历**：按相邻时间中位数识别日（0.8–1.5 天，季节周期 7）、周（6–8 天，季节周期 52）和月（27–32 天，季节周期 12）。周频用首个观测日的星期做 `7D` 网格，避免周一/周日锚点错位。任一观测不在网格上（如周三的点挪到周四）时不丢点、不改写，`calendar.status=irregular`，附 `off_grid_points` 与 `off_grid_examples`，序列按原始观测建模；对齐网格时 `missing_periods` 恒 ≥ 0。
 * **缺口**：`zero` 对缺失桶补 0。`interpolate` 线性插值，不把缺失写成 0，并在 caveats 说明。`error` 在缺失期数大于 0 时抛 ValueError，REST 返回 400，不返回 500。`calendar.status=ok` 时报告带 `gap_policy`。
+* **留出评估（无泄漏）**：先在带缺口的原始序列上切分训练/留出，再填补训练段：`interpolate` 只在训练段内部插值，留出期 MAPE 仅在真实观测点上计算（无观测点则为 null）；`zero` 训练段缺口补 0。`order=auto` 时留出评估只在训练段上重新选阶，结果写入 `holdout.holdout_selected_order`，不复用全序列选出的阶数。
 * **MAPE**：留出期实际值没有非零元素时 MAPE 为 null，不再返回 0。此时 `beats_naive` 与 `beats_seasonal_naive` 为 null，caveat 说明 MAPE 不可定义。
 
 ### 实测：1000 万行上的 EDA 与相关
