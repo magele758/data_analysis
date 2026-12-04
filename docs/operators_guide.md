@@ -112,13 +112,21 @@ DATA_AGENT_MCP_TRANSPORT=streamable-http .venv/bin/python -m app.mcp_server
 * REST `POST /api/v1/tools/spss_regression` 的 `statistics` 与 MCP `spss_regression_analysis` 的 `model_report` 使用同一报告结构。分析页选择「岭回归 Ridge」后可填写 L2 正则化强度。
 
 ### 14. 自动化洞察挖掘算子 (`detect_automated_insights`)
-* **异常点 (Outliers)**：3-Sigma、IQR、孤立森林。REST：`POST /api/v1/insights/outliers`。
+* **异常点 (Outliers)**：3-Sigma、IQR、MAD、孤立森林。REST：`POST /api/v1/insights/outliers`。`method=mad` 用修正 z 分数 `0.6745*|x-median|/MAD`，对重尾数据更稳；**所有方法**（`z_score`/`iqr`/`mad`/`isolation_forest`）在列内全为非有限值（NaN/Inf）或无非空行时均返回 `evaluable=false`、`outlier_count=0`（过滤非有限值时 `evidence.caveats` 记录 `non_finite_dropped`）；另外 `mad` 在 MAD=0（常数列或≥50% 取值相同）时同样返回 `evaluable=false`、`outlier_count=0` 并在 `evidence.caveats` 写明“MAD=0 / not evaluable / 不可评估”，不会当作“无异常”。缩放按方法区分：`z_score`/`iqr` 在 |x|∈[1e-100,1e100] 直接计算，超出该范围按精确 2 的幂缩放（无尾数舍入）；`mad` 用未缩放中位数，|median|≤1e150 时直接作差（对次正规数 `5e-324` 同样精确），|median|>1e150 时用四分之一差值防溢出，极小非零统计量保留完整浮点精度、不被抹成 0；`isolation_forest` 在超出 [1e-30,1e30] 时按精确 2 的幂缩放以适配 float32 边界。全部输出严格 JSON（无 NaN/Inf）。
 * **趋势与拐点 (Trends)**：线性回归斜率显著性检验 + 滑动窗口斜率突变拐点识别。REST：`POST /api/v1/insights/trends`。
 * **支配度 (Dominance)**：基尼系数（Gini）与帕累托 80/20 集中度。REST：`POST /api/v1/insights/dominance`。
 * MCP 仍是一个 `detect_automated_insights`。三条 REST 用 `AnalysisResponse`：完整结果在 `statistics`，样本行在 `data_preview`（异常点、序列预览、头部贡献者）。
 
 ### 15. 内存多维 OLAP 聚合算子 (`memory_olap_aggregation`)
 * **作用**：多维切片切块（Slice & Dice）、Rollup 与 Cube 聚合。
+
+### 时序预测算子 (`timeseries_forecast`)
+* **入口**：MCP `timeseries_forecast`；REST `POST /api/v1/tools/timeseries`。默认 `order=fixed`、`gap_policy=zero`，旧调用不传这两个字段时行为与以前一致。`evidence.method` 在固定阶 ARIMA 下仍是 `arima`。
+* **阶数**：`fixed` 拟合 ARIMA(1,1,1)，`selected_order` 为 `[1,1,1]`。`auto` 在 `p∈{0,1,2}`、`d∈{0,1}`、`q∈{0,1,2}` 且排除 `(0,0,0)` 的 17 个候选上按 AIC 选阶，优先已收敛且 AIC 有限的模型。搜索受 5 秒预算约束；超时后停止探索剩余候选并选用已评估的最优有效阶，若尚无有效候选则回退 `(1,1,1)`。每个候选拟合完成之后（包括最后一个）立即检查 `time.monotonic() >= deadline`：即便该候选在截止前开始、截止后才结束，也记 `order_selection.budget_exhausted=true` 并写入 `evidence.caveats`。caveat 按剩余候选数如实表述：剩余候选数大于 0 时写明「停止探索剩余 N 个候选」；若 17 个候选均已评估、仅最后一个候选的拟合跨越了 5 秒预算，则写明全部候选均已评估、只有最终候选耗时超出预算，不声称提前停止或跳过候选。单次拟合限 `maxiter=50`。已超时且尚无有效候选时，若 `(1,1,1)` 已经评估过就复用该结果，避免无界二次拟合；若必须回退，只做一次有界拟合，并在 `candidates`（`fallback: true`，以及 `budget_exhausted: true`）和 caveats 中同时注明预算耗尽与固定阶回退。`selected_order` 始终出现在 `candidates` 中；连回退也失败则抛 ValueError。收敛状态取自每次拟合结果自身的 `mle_retvals`，不依赖全局 `warnings`，多线程并发不会串扰；未收敛与拟合失败写入候选的 `converged` 和 caveats，不静默丢弃。返回 `selected_order` 与 `order_selection`（`mode`、`selected_order`、`selected_aic`、`candidates`）。非 ARIMA（指数平滑）的 `selected_order` 为 null。
+* **日历**：按相邻时间中位数识别日（0.8–1.5 天，季节周期 7）、周（6–8 天，季节周期 52）和月（27–32 天，季节周期 12）。周频用首个观测日的星期做 `7D` 网格，避免周一/周日锚点错位。任一观测不在网格上（如周三的点挪到周四）时不丢点、不改写，`calendar.status=irregular`，附 `off_grid_points` 与 `off_grid_examples`，序列按原始观测建模；对齐网格时 `missing_periods` 恒 ≥ 0。任一时间键为 NULL 或无法解析（`unparseable_time_rows > 0`）时，不得在校验网格前丢弃这些行再报 `calendar.status=ok`：保留全部原始观测（包括时间为空、值为 999 的那一行），`calendar.status=irregular`，并带 `unparseable_time_rows`，caveats 说明因此没有构建规则日历脊。数值型时间列含 NULL 同样按 `irregular` 处理；纯数值且无 NULL 才是 `not_a_date`。`unparseable_time_rows` 按原始行数计（SQL 同时取 `COUNT(*) AS "__ts_row_count"`），多条 NULL 或相同非法字符串不会被 `GROUP BY` 合并；此时改按未分组的原始非空观测建模（`ORDER BY 1 ASC NULLS LAST`，按位置排序，不受源列名与别名冲突影响），`rows_used` 等于全部原始观测数，`historical_preview` 与图表历史点同样返回全部未分组原始观测，不在 200 行处截断。混合 ISO 日期与时间戳（如 `2024-01-01` 与 `2024-01-10T00:00:00`）按逐元素 `format='mixed'` 解析，不会被误判为不可解析。无无效时间键时仍按时间键 `GROUP BY` 汇总。
+* **缺口**：`zero` 对缺失桶补 0。`interpolate` 线性插值，不把缺失写成 0，并在 caveats 说明。`error` 在缺失期数大于 0 时抛 ValueError，REST 返回 400，不返回 500。`calendar.status=ok` 时报告带 `gap_policy`。
+* **留出评估（无泄漏）**：先在带缺口的原始序列上切分训练/留出，再填补训练段：`interpolate` 只在训练段内部插值，留出期 MAPE 仅在真实观测点上计算（无观测点则为 null）；`zero` 训练段缺口补 0。`order=auto` 时留出评估只在训练段上重新选阶，结果写入 `holdout.holdout_selected_order`，不复用全序列选出的阶数。留出拟合实例的 `mle_retvals['converged']` 写入 `holdout.converged`，训练段自动选阶的 `selection_notes` 一并返回。无论 `order=fixed`、`order=auto` 还是非 ARIMA，只要留出拟合未收敛，或训练段选阶产生未收敛/超时告警，该告警同时追加到 `holdout.caveat` 和顶层 `evidence.caveats`。留出训练段选阶已产生告警后，固定阶 `(1,1,1)` 回退也拟合失败时，`holdout.status=failed`，但仍返回 `selection_notes`、`converged=false`、`holdout_budget_exhausted`，并把这些告警写入 `holdout.caveat` 和顶层 `evidence.caveats`，不丢弃。
+* **MAPE**：留出期实际值没有非零元素时 MAPE 为 null，不再返回 0。此时 `beats_naive` 与 `beats_seasonal_naive` 为 null，caveat 说明 MAPE 不可定义。
 
 ### 实测：1000 万行上的 EDA 与相关
 
@@ -133,7 +141,11 @@ DATA_AGENT_MCP_TRANSPORT=streamable-http .venv/bin/python -m app.mcp_server
 
 `DATA_AGENT_RAY_ENABLED=true` 时，行数达到 `DATA_AGENT_RAY_MIN_ROWS`（默认 100 万）的 Pearson 相关会把数值列写成临时 Parquet，按第一列的哈希把行切成多片，合并充分统计量。方差分解用同一开关合并分片分组矩，`backend` 写在 caveat 里。装了 `ray` 就用 Ray 任务，没装就在本进程跑同一份分片函数，结果与单次扫描一致。默认关闭。远程 `DATA_AGENT_RAY_ADDRESS` 要求 worker 能读到这台机器的临时文件。沙箱关掉外部访问后，这条连接不能再写出文件，分片就留在会话连接上，`backend=session`。
 
-`discover_insights` 在配置了 `DATA_AGENT_LLM_BASE_URL` 时，把洞察的 id、标题、严重度和证据字段发给兼容 OpenAI 的接口，只接受一组 id 作为新顺序。接口缺失或失败时按 `severity` 排，并在 `ranking_caveat` 里说明。统计量不由模型重算。
+`discover_insights` 在配置了 `DATA_AGENT_LLM_BASE_URL` 时，把洞察的 id、标题、严重度和证据字段发给兼容 OpenAI 的接口，只接受一组 id 作为新顺序。接口缺失或失败时按 `severity` 排，并在 `ranking_caveat` 里说明。统计量不由模型重算。外发的只有 id/type/title/severity 和精简 evidence（operator/method/rows_scanned/rows_used/caveats 前 3 条），不含 `evidence_v2`、`next_actions` 或明细样本行。
+
+`discover_insights` 新增 `outlier_method`（`z_score` 默认、`iqr`、`mad`，非法值 REST 返回 4xx），MAD 不可评估时记入 `caveats`。每条洞察保留 `evidence` 并新增 `evidence_v2`（`schema_version=2.0`，`causal_claim=false`）。顶层新增 `next_actions`：`compare_metric`、`decompose_change`（`mode=dimension`，存在多度量或率语义时另给 `mode=ratio_dimension`）、`analyze_sensitivity`（`method=mad`）的请求模板。模板固定 `time.completeness='strict'`、`time.complete_until=null`；窗口起止日期与 `time.complete_until` 水位列在 `caller_must_fill`，引擎不会代填，调用方补齐后才能通过 `MetricCompareRequest` / `DecompositionRequest` / `SensitivityRequest` 校验。
+
+`discover_report`（`/api/v1/reports/discover`、`discover_business_report`）新增 `metric_candidates`、`time_candidates`、`endorsement`、`context_hints`；疑似 ID 列（列名 `id`/`*_id`/`id_*`/`*_no`/`*_code`/编号/序号/主键，或整型且非空≥10 行、不同值占比≥0.95）不会成为首选指标，连续浮点指标不受基数规则影响。列名别名只加分，不能覆盖 `excluded_as_id`。时间列按 `COUNT(TRY_CAST(col AS DATE))` 的可解析行数排序，`suggestions.time_column` 只选 `parseable_dates` > 0 的最高分候选（原生 DATE/TIMESTAMP 高于可解析文本；不可解析的文本列 `date` 不会盖过有效 DATE 列）。数值列和时间列先筛选再统计，不因总列数超过 200 漏掉后面的度量。余额（`closing_balance`）与去重人数（`distinct_count`）应走 `compare_metric`，不可相加分解，不要指向 `decompose_change`。比率（`ratio`）可走 `compare_metric` 或 `decompose_change`（`mode=ratio` 或 `mode=ratio_dimension`）。可加流量（`sum`）可走 `decompose_change`（`mode=dimension`）。
 
 ---
 
