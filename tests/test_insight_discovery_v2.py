@@ -817,3 +817,16 @@ def test_mad_subnormal_and_tiny_baselines_are_preserved():
     assert res["evaluable"] is True and res["outlier_count"] == 1
     assert res["baseline_median"] == 2e-200 and res["baseline_mad"] == 1e-200
     _assert_json_safe(res)
+
+
+def test_discover_report_blocks_external_file_replacement_scan(tmp_path):
+    csv_file = tmp_path / "secret_external.csv"
+    csv_file.write_text("col_a,col_b\n1,2\n", encoding="utf-8")
+    mgr = SessionManager()
+    sid = "p1a-no-external-scan"
+    mgr.get_or_create_session(sid)
+    try:
+        with pytest.raises(ValueError, match="数据表不存在"):
+            discover_report(sid, str(csv_file))
+    finally:
+        mgr.drop_session(sid)

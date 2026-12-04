@@ -26,18 +26,37 @@ def _query(session_id, sql, limit=2500):
     return run_duckdb_sql(session_id, sql, limit=limit, governed=True, endorsed_only=False, record_trail=False)['data']
 
 
+def _ascii_lower(name: str) -> str:
+    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in name)
+
+
 def _find_dataset(sess, table):
-    meta = sess.datasets.get(table)
-    if meta is None:
-        meta = next((m for k, m in sess.datasets.items() if k.lower() == table.lower()), None)
-    return meta
+    target = _ascii_lower(table)
+    # Reverse order: latest registration wins, matching DuckDB overwrite semantics.
+    for key, meta in reversed(list(sess.datasets.items())):
+        if _ascii_lower(key) == target:
+            return meta
+    return None
+
+
+def _in_session_catalog(cur, table: str) -> bool:
+    target = _ascii_lower(table)
+    for query in (
+        "SELECT table_name FROM duckdb_tables() WHERE NOT internal",
+        "SELECT view_name FROM duckdb_views() WHERE NOT internal",
+    ):
+        for (name,) in cur.execute(query).fetchall():
+            if _ascii_lower(str(name)) == target:
+                return True
+    return False
 
 
 def _cursor_query(session_id, dataset_name, sql):
     """Read-only metadata/profile query on an independent cursor.
 
     Never goes through run_duckdb_sql: that path sets enable_external_access=false, which cannot be
-    restored on DuckDB 1.5.5. SQL here is built internally from schema-validated, quoted identifiers.
+    restored on DuckDB 1.5.5. Only resolves objects already registered in the session so DuckDB
+    cannot fall back to external file replacement scans.
     """
     sess = SessionManager().get_session(session_id)
     if not sess:
@@ -50,6 +69,8 @@ def _cursor_query(session_id, dataset_name, sql):
             meta = _find_dataset(sess, dataset_name)
             if meta is not None:
                 cur.register(meta.name, meta.table)
+            elif not _in_session_catalog(cur, dataset_name):
+                raise ValueError("数据表不存在或会话已失效，请重新导入")
             res = cur.execute(sql)
             names = [d[0] for d in res.description]
             return [dict(zip(names, row)) for row in res.fetchall()]
