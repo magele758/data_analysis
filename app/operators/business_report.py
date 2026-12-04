@@ -71,18 +71,32 @@ _VIEW_HEADER_RE = re.compile(
 )
 
 
+# Single-quoted / dollar-quoted strings and comments are blanked; double-quoted identifiers are kept.
+_SQL_LEX_RE = re.compile(
+    r"'(?:''|[^'])*'"
+    r"|\$((?:[A-Za-z_][A-Za-z0-9_]*)?)\$[\s\S]*?\$\1\$"
+    r"|--[^\n]*"
+    r"|/\*[\s\S]*?\*/"
+    r'|"(?:""|[^"])*"'
+)
+_AS_ALIAS_RE = re.compile(r'(?<![a-z0-9_$])as\s+(?:"(?:""|[^"])*"|[a-z_][a-z0-9_$]*)')
+
+
 def _view_body_refs_unqualified(vsql, nm):
     """True when a view's SELECT body mentions `nm` as a standalone SQL identifier (word-boundary
-    or exact double-quoted token), ignoring explicit `memory.main.<nm>` persistent-catalog refs."""
+    or exact double-quoted token), ignoring string literals, comments, `AS <alias>` and explicit
+    `memory.main.<nm>` persistent-catalog refs."""
     m = _VIEW_HEADER_RE.match(vsql)
-    body = _ascii_lower(vsql[m.end():] if m else vsql)
+    body = vsql[m.end():] if m else vsql
+    body = _SQL_LEX_RE.sub(lambda mt: mt.group(0) if mt.group(0).startswith('"') else ' ', body)
+    body = _ascii_lower(body)
     dq = nm.replace('"', '""')
     qual_pat = (
         r'(?:"memory"|(?<![a-z0-9_$])memory)\s*\.\s*'
         r'(?:"main"|(?<![a-z0-9_$])main)\s*\.\s*'
         r'(?:"' + re.escape(dq) + r'"|(?<![a-z0-9_$])' + re.escape(nm) + r'(?![a-z0-9_$]))'
     )
-    stripped = re.sub(qual_pat, ' ', body)
+    stripped = _AS_ALIAS_RE.sub(' ', re.sub(qual_pat, ' ', body))
     ident_pat = (
         r'(?<!")"' + re.escape(dq) + r'"(?!")'
         r'|(?<![a-z0-9_$"])' + re.escape(nm) + r'(?![a-z0-9_$"])'
@@ -149,9 +163,136 @@ _NATIVE_COPY_TYPES = ('VARIANT', 'TIME WITH TIME ZONE', 'TIMETZ', 'HUGEINT', 'UH
                       'UNION', 'BIGNUM', 'VARINT')
 
 
-def _mirror_table(sb, con, db, schema, tname, is_temp, n):
+def _lex_skip(s, i):
+    """End index of the quoted run / comment starting at s[i], or None when s[i] starts neither."""
+    c = s[i]
+    if c in '"\'':
+        j = i + 1
+        while j < len(s):
+            if s[j] == c:
+                if s[j + 1:j + 2] == c:
+                    j += 2
+                    continue
+                return j + 1
+            j += 1
+        return len(s)
+    if s.startswith('--', i):
+        nl = s.find('\n', i)
+        return len(s) if nl < 0 else nl
+    if s.startswith('/*', i):
+        end = s.find('*/', i + 2)
+        return len(s) if end < 0 else end + 2
+    return None
+
+
+_COLUMN_STOP_WORDS = frozenset(('GENERATED', 'DEFAULT', 'CHECK', 'REFERENCES', 'PRIMARY', 'UNIQUE', 'CONSTRAINT'))
+_TABLE_CONSTRAINT_WORDS = frozenset(('PRIMARY', 'UNIQUE', 'CHECK', 'FOREIGN', 'CONSTRAINT'))
+_WORD_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_$]*')
+
+
+def _split_table_defs(tsql):
+    """Top-level comma-separated fragments of the outer `(...)` of a CREATE TABLE statement."""
+    i, n = 0, len(tsql)
+    while i < n and tsql[i] != '(':
+        i = _lex_skip(tsql, i) or i + 1
+    if i >= n:
+        return []
+    frags, depth, start = [], 1, i + 1
+    i += 1
+    while i < n:
+        end = _lex_skip(tsql, i)
+        if end is not None:
+            i = end
+            continue
+        c = tsql[i]
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                frags.append(tsql[start:i])
+                return frags
+        elif c == ',' and depth == 1:
+            frags.append(tsql[start:i])
+            start = i + 1
+        i += 1
+    return frags
+
+
+def _skip_ws_comments(s, i):
+    while i < len(s):
+        if s[i].isspace():
+            i += 1
+        elif s.startswith('--', i) or s.startswith('/*', i):
+            i = _lex_skip(s, i)
+        else:
+            break
+    return i
+
+
+def _extract_column_collations(tsql):
+    """{ascii_lower(column): collation spec} read lexically from duckdb_tables().sql, the only catalog
+    surface that keeps column-level COLLATE. Quotes, comments and nested parens (DEFAULT/CHECK/type
+    arguments) are skipped, so a COLLATE inside them is never picked up."""
+    collations = {}
+    for frag in _split_table_defs(tsql or ''):
+        i = _skip_ws_comments(frag, 0)
+        if i >= len(frag):
+            continue
+        if frag[i] == '"':
+            end = _lex_skip(frag, i)
+            col, i = frag[i + 1:end - 1].replace('""', '"'), end
+        else:
+            m = re.compile(r'[^\s(),"\']+').match(frag, i)
+            if not m:
+                continue
+            col, i = m.group(0), m.end()
+            if col.upper() in _TABLE_CONSTRAINT_WORDS and (i >= len(frag) or frag[i].isspace() or frag[i] == '('):
+                continue
+        depth = 0
+        while i < len(frag):
+            end = _lex_skip(frag, i)
+            if end is not None:
+                i = end
+                continue
+            c = frag[i]
+            if c == '(':
+                depth += 1
+            elif c == ')':
+                depth -= 1
+            elif depth == 0 and (c.isalpha() or c == '_') and not (i and (frag[i - 1].isalnum() or frag[i - 1] in '_$.')):
+                word = _WORD_RE.match(frag, i).group(0)
+                up = word.upper()
+                if up in _COLUMN_STOP_WORDS:
+                    break
+                i += len(word)
+                if up == 'COLLATE':
+                    i = _skip_ws_comments(frag, i)
+                    spec_start = i
+                    while i < len(frag):
+                        if frag[i] == '"':
+                            i = _lex_skip(frag, i)
+                        else:
+                            m = _WORD_RE.match(frag, i)
+                            if not m:
+                                break
+                            i = m.end()
+                        if i < len(frag) and frag[i] == '.':
+                            i += 1
+                            continue
+                        break
+                    spec = frag[spec_start:i].strip()
+                    if spec:
+                        collations[_ascii_lower(col)] = spec
+                    break
+                continue
+            i += 1
+    return collations
+
+
+def _mirror_table(sb, con, db, schema, tname, is_temp, tsql, n):
     """Recreate one base table on the sandbox with plain column definitions from DESCRIBE
-    (preserving native DuckDB types while omitting GENERATED expressions, sequence DEFAULTs,
+    (preserving native DuckDB types and column COLLATE while omitting GENERATED expressions, sequence DEFAULTs,
     and table constraints), then copy evaluated row values. Persistent tables land in
     memory.<schema> (never temp.main); temp tables in temp.main."""
     q_src = f'{quote(db)}.{quote(schema)}.{quote(tname)}'
@@ -161,7 +302,12 @@ def _mirror_table(sb, con, db, schema, tname, is_temp, n):
     cols_info = con.execute(f'DESCRIBE {q_src}').fetchall()
     if not cols_info:
         raise ValueError(_MISSING)
-    col_defs = ', '.join(f'{quote(str(c[0]))} {c[1]}' for c in cols_info)
+    collations = _extract_column_collations(tsql)
+    col_defs = ', '.join(
+        f'{quote(str(c[0]))} {c[1]}'
+        + (f' COLLATE {collations[_ascii_lower(str(c[0]))]}' if _ascii_lower(str(c[0])) in collations else '')
+        for c in cols_info
+    )
     create_sql = (
         f'CREATE TEMP TABLE {quote(tname)} ({col_defs})'
         if is_temp
@@ -219,11 +365,11 @@ def _build_view_sandbox(sess, con, target):
         for schema in {v[0] for v in persistent if v[0] != 'main'}:
             sb.execute(f'CREATE SCHEMA IF NOT EXISTS {quote(schema)}')
 
-        tables = con.execute('SELECT database_name, schema_name, table_name, temporary FROM duckdb_tables() '
+        tables = con.execute('SELECT database_name, schema_name, table_name, temporary, sql FROM duckdb_tables() '
                              'WHERE NOT internal ORDER BY temporary ASC').fetchall()
         dataset_keys = {_ascii_lower(k) for k in sess.datasets}
         persistent_main_names = {_ascii_lower(v[1]) for v in persistent if v[0] == 'main'}
-        for n, (db, schema, tname, is_temp) in enumerate(tables):
+        for n, (db, schema, tname, is_temp, tsql) in enumerate(tables):
             low = _ascii_lower(tname)
             if not is_temp and db == cur_db and schema == 'main':
                 persistent_main_names.add(low)
@@ -233,7 +379,7 @@ def _build_view_sandbox(sess, con, target):
                 continue
             if is_temp and low in dataset_keys:
                 continue  # an Arrow dataset of the same name wins and is mirrored below
-            _mirror_table(sb, con, db, schema, tname, is_temp, n)
+            _mirror_table(sb, con, db, schema, tname, is_temp, tsql, n)
         for _, meta in sorted(((i, m) for i, m in enumerate(sess.datasets.values())),
                               key=lambda im: (getattr(im[1], 'loaded_at', 0.0), im[0])):
             sb.register(meta.name, meta.table)

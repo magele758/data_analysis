@@ -1171,3 +1171,70 @@ def test_replay_views_word_boundary_does_not_deadlock_prefix_view_names():
     assert r_v.status_code == 200, r_v.text
     assert r_v.json()["periods"]["current_start"] == "2024-02-01"
     assert _ext_access(con) is True
+
+
+def test_view_sandbox_preserves_column_collate_and_ignores_collate_in_defaults():
+    from app.operators.business_report import _extract_column_collations
+
+    sid = "p1a_collate_mirror"
+    con = _session(sid).get_duckdb_conn()
+    con.execute("CREATE SEQUENCE p1a_collate_seq START 1")
+    con.execute(
+        "CREATE TABLE col_base ("
+        "id INTEGER DEFAULT nextval('p1a_collate_seq'), "
+        "category VARCHAR COLLATE NOCASE, "
+        "tag VARCHAR COLLATE NOACCENT.NOCASE, "
+        '"a, (b)" VARCHAR COLLATE NOCASE NOT NULL, '
+        "note VARCHAR DEFAULT 'COLLATE POSIX', "
+        "amount DOUBLE, "
+        "doubled DOUBLE GENERATED ALWAYS AS (amount * 2) VIRTUAL, "
+        "order_date DATE)"
+    )
+    for m, cat, tag in ((1, "retail", "Café"), (2, "RETAIL", "cafe")):
+        con.execute(
+            "INSERT INTO col_base (category, tag, \"a, (b)\", amount, order_date) "
+            f"SELECT '{cat}', '{tag}', 'x', i::DOUBLE, DATE '2024-0{m}-01' FROM range(1, 7) t(i)"
+        )
+    con.execute("CREATE VIEW v_cat AS SELECT * FROM col_base WHERE category = 'retail'")
+    con.execute("CREATE VIEW v_tag AS SELECT * FROM col_base WHERE tag = 'cafe'")
+    for name in ("v_cat", "v_tag"):
+        resp = _discover(sid, name)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["periods"]["current_start"] == "2024-02-01"
+    assert _ext_access(con) is True
+
+    tsql = con.execute("SELECT sql FROM duckdb_tables() WHERE table_name = 'col_base'").fetchone()[0]
+    assert _extract_column_collations(tsql) == {
+        "category": "NOCASE", "tag": "NOACCENT.NOCASE", "a, (b)": "NOCASE"}
+    synthetic = (
+        'CREATE TABLE t(x VARCHAR DEFAULT(\'a, COLLATE NOCASE\'), y INTEGER CHECK(y > 0), '
+        '"c""d" VARCHAR /* COLLATE X */ COLLATE "NOACCENT.NOCASE" DEFAULT(\'z\'), '
+        'w VARCHAR CHECK(w COLLATE NOCASE = \'a\'), PRIMARY KEY(x), q VARCHAR COLLATE a.b -- COLLATE c\n);'
+    )
+    assert _extract_column_collations(synthetic) == {'c"d': '"NOACCENT.NOCASE"', "q": "a.b"}
+
+
+def test_view_ref_ignores_string_literals_comments_and_aliases_but_keeps_real_deps():
+    from app.operators.business_report import _view_body_refs_unqualified as refs
+
+    assert not refs("CREATE VIEW vv AS SELECT 'v' AS label, 'a''v''b' AS esc, /* v */ amount AS v FROM t -- v", "v")
+    assert not refs("CREATE VIEW vv AS SELECT $$v$$ AS x, 'foo v bar' AS y FROM base AS v", "v")
+    assert refs('CREATE VIEW x AS SELECT * FROM "v"', "v")
+    assert refs("CREATE VIEW x AS SELECT * FROM v", "v")
+    assert refs("CREATE VIEW x AS SELECT 'q' AS l FROM v", "v")
+
+    sid = "p1a_literal_views"
+    con = _session(sid).get_duckdb_conn()
+    _dated_base(con, "src_tbl", "2024-02-01")
+    _dated_base(con, "v", "2024-01-01")
+    con.execute(
+        "CREATE VIEW vv AS SELECT 'v' AS label, 'a''v''b' AS esc, amount AS v, order_date, amount "
+        "/* v */ FROM src_tbl"
+    )
+    con.execute("CREATE TEMP VIEW v AS SELECT amount * 2 AS amount, order_date FROM vv")
+    con.execute("CREATE VIEW v_uses_v AS SELECT * FROM v")
+    for name in ("vv", "v", "v_uses_v"):
+        r = _discover(sid, name)
+        assert r.status_code == 200, r.text
+        assert r.json()["periods"]["current_start"] == "2024-02-01"
+    assert _ext_access(con) is True
