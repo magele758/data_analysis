@@ -135,9 +135,65 @@ _SUBQUERY_KW = frozenset(('select', 'with', 'values', 'from', 'table'))
 _FROM_ITEM_PREV_KW = frozenset(('from', 'join', 'lateral', 'only'))
 
 
-def _new_frame(mode=False, activate_cte=None):
+def _new_frame(mode=False, activate_cte=None, rec_cte=None, rec_split=None):
     return {'mode': mode, 'ctes': set(), 'activate_cte': activate_cte,
-            'cte_state': None, 'cte_recursive': False, 'cte_name': None}
+            'cte_state': None, 'cte_recursive': False, 'cte_name': None,
+            'rec_cte': rec_cte, 'rec_split': rec_split}
+
+
+def _matching_paren(tokens, open_idx):
+    """Index of the ')' paired with tokens[open_idx], or None when unclosed."""
+    depth = 0
+    for k in range(open_idx, len(tokens)):
+        if tokens[k] == ('punct', '('):
+            depth += 1
+        elif tokens[k] == ('punct', ')'):
+            depth -= 1
+            if depth == 0:
+                return k
+    return None
+
+
+def _find_recursive_split(tokens, open_idx):
+    """For a CTE body opened at tokens[open_idx], the index of the first token of the recursive branch:
+    right side of the LAST top-level `UNION [ALL|DISTINCT]` (UNION/EXCEPT are left-associative, INTERSECT binds
+    tighter). A trailing top-level EXCEPT or UNION ... BY NAME makes the CTE non-recursive -> None."""
+    close = _matching_paren(tokens, open_idx)
+    if close is None:
+        return None
+    lo, hi = open_idx + 1, close
+    while lo < hi and tokens[lo] == ('punct', '(') and _matching_paren(tokens, lo) == hi - 1:
+        lo += 1
+        hi -= 1
+    split_idx, depth, j = None, 0, lo
+    while j < hi:
+        tok = tokens[j]
+        if tok == ('punct', '('):
+            depth += 1
+        elif tok == ('punct', ')'):
+            depth -= 1
+        elif depth == 0 and tok == ('word', 'union'):
+            k = j + 1
+            if k < hi and tokens[k] in (('word', 'all'), ('word', 'distinct')):
+                k += 1
+            if tokens[k:k + 2] == [('word', 'by'), ('word', 'name')]:
+                split_idx, j = None, k + 2
+            else:
+                split_idx, j = k, k
+            continue
+        elif depth == 0 and tok == ('word', 'except'):
+            split_idx = None
+        j += 1
+    return split_idx
+
+
+def _visible_ctes(frames, idx):
+    vis = set()
+    for f in frames:
+        vis.update(f['ctes'])
+        if f['rec_cte'] is not None and idx >= f['rec_split']:
+            vis.add(f['rec_cte'])
+    return vis
 
 
 def _view_body_refs_unqualified(vsql, nm):
@@ -181,16 +237,33 @@ def _view_body_refs_unqualified(vsql, nm):
             if (kind, val) == ('word', 'as'):
                 cur['cte_state'] = 'after_as'
                 continue
+            if (kind, val) == ('word', 'using'):
+                cur['cte_state'] = 'using_key'
+                continue
+            cur['cte_state'], cur['cte_recursive'] = None, False
+        elif state == 'using_key':
+            if (kind, val) == ('word', 'key'):
+                cur['cte_state'] = 'using_key_cols'
+                continue
+            cur['cte_state'], cur['cte_recursive'] = None, False
+        elif state == 'using_key_cols':
+            if (kind, val) == ('punct', '('):
+                frames.append(_new_frame('cte_cols'))
+                cur['cte_state'] = 'expect_as'
+                continue
+            cur['cte_state'], cur['cte_recursive'] = None, False
+        elif state == 'expect_as':
+            if (kind, val) == ('word', 'as'):
+                cur['cte_state'] = 'after_as'
+                continue
             cur['cte_state'], cur['cte_recursive'] = None, False
         elif state == 'after_as':
             if kind == 'word' and val in ('not', 'materialized'):
                 continue
             if (kind, val) == ('punct', '('):
-                if cur['cte_recursive']:
-                    cur['ctes'].add(cur['cte_name'])
-                    frames.append(_new_frame())
-                else:
-                    frames.append(_new_frame(activate_cte=cur['cte_name']))
+                rec_split = _find_recursive_split(tokens, i) if cur['cte_recursive'] else None
+                rec_cte = cur['cte_name'] if rec_split is not None else None
+                frames.append(_new_frame(activate_cte=cur['cte_name'], rec_cte=rec_cte, rec_split=rec_split))
                 cur['cte_state'] = 'after_body'
                 continue
             cur['cte_state'], cur['cte_recursive'] = None, False
@@ -203,7 +276,7 @@ def _view_body_refs_unqualified(vsql, nm):
                 elif top is True and not (nxt[0] == 'word' and nxt[1] in _SUBQUERY_KW) and (
                         prev == ('punct', ',') or prev == ('punct', '(')
                         or (prev[0] == 'word' and prev[1] in _FROM_ITEM_PREV_KW)):
-                    if _match_temp_rel(tokens, i + 1, target, set().union(*(f['ctes'] for f in frames))):
+                    if _match_temp_rel(tokens, i + 1, target, _visible_ctes(frames, i + 1)):
                         return True
                     frames.append(_new_frame(True))
                 else:
@@ -214,7 +287,7 @@ def _view_body_refs_unqualified(vsql, nm):
                     if done['activate_cte'] is not None:
                         frames[-1]['ctes'].add(done['activate_cte'])
             elif val == ',' and top is True:
-                if _match_temp_rel(tokens, i + 1, target, set().union(*(f['ctes'] for f in frames))):
+                if _match_temp_rel(tokens, i + 1, target, _visible_ctes(frames, i + 1)):
                     return True
         elif kind == 'word':
             if val == 'with':
@@ -225,10 +298,10 @@ def _view_body_refs_unqualified(vsql, nm):
                 if i and tokens[i - 1] == ('word', 'distinct'):
                     continue
                 cur['mode'] = True
-                if _match_temp_rel(tokens, i + 1, target, set().union(*(f['ctes'] for f in frames))):
+                if _match_temp_rel(tokens, i + 1, target, _visible_ctes(frames, i + 1)):
                     return True
             elif val in ('join', 'table', 'pivot', 'unpivot'):
-                if _match_temp_rel(tokens, i + 1, target, set().union(*(f['ctes'] for f in frames))):
+                if _match_temp_rel(tokens, i + 1, target, _visible_ctes(frames, i + 1)):
                     return True
             elif val in _FROM_RESET_KW and top != 'func':
                 cur['mode'] = False

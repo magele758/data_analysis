@@ -1344,3 +1344,112 @@ def test_temp_view_waits_for_other_shadowed_temp_view_before_binding():
     assert resp.status_code == 200, resp.text
     assert resp.json()["periods"]["current_start"] == "2024-02-01"
     assert _ext_access(con) is True
+
+
+def test_recursive_cte_anchor_outer_dependency_waits_for_shadowed_temp_view():
+    from app.operators.business_report import _view_body_refs_unqualified as refs
+
+    def body(sql):
+        return f"CREATE VIEW detail_view AS {sql}"
+
+    def rec(inner):
+        return body(f"WITH RECURSIVE sales(n) AS ({inner}) SELECT * FROM sales")
+
+    assert refs(rec("SELECT n FROM sales UNION ALL SELECT n FROM sales WHERE FALSE"), "sales") is True
+    assert refs('CREATE VIEW a_detail(amount, order_date) AS WITH RECURSIVE sales (amount, order_date) AS '
+                '(SELECT sales.amount, sales.order_date FROM sales UNION ALL SELECT amount, order_date '
+                'FROM sales WHERE (1 = 0)) SELECT amount, order_date FROM sales', "sales") is True
+    assert refs(rec("SELECT n FROM (SELECT 1 AS n UNION ALL SELECT 2) q JOIN sales ON TRUE "
+                    "UNION ALL SELECT n + 1 FROM sales WHERE n < 3"), "sales") is True
+    assert refs(rec("SELECT 1 UNION ALL SELECT n FROM sales UNION ALL SELECT n + 1 FROM sales WHERE n < 3"),
+                "sales") is True
+    assert refs(rec("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT n + 1 FROM sales WHERE n < 3"), "sales") is False
+    assert refs(rec("SELECT 1 UNION ALL (SELECT n FROM sales UNION ALL SELECT n FROM sales)"), "sales") is False
+    assert refs(rec("SELECT 1 AS n UNION ALL BY NAME SELECT n FROM sales"), "sales") is True
+    assert refs(rec("SELECT 1 INTERSECT SELECT n FROM sales"), "sales") is True
+    assert refs(rec("SELECT 1 EXCEPT SELECT n FROM sales"), "sales") is True
+    assert refs(rec("SELECT 1 UNION ALL SELECT 2 EXCEPT SELECT n FROM sales"), "sales") is True
+    assert refs(rec("SELECT 1 UNION ALL SELECT n FROM sales INTERSECT SELECT 2"), "sales") is False
+    assert refs(body("WITH RECURSIVE sales AS (SELECT * FROM sales) SELECT * FROM sales"), "sales") is True
+    assert refs(body("WITH RECURSIVE sales AS (SELECT * FROM src) SELECT * FROM sales"), "sales") is False
+    assert refs(rec("(SELECT 1 UNION ALL SELECT n + 1 FROM sales WHERE n < 3)"), "sales") is False
+    assert refs(body("WITH RECURSIVE sales(n) AS ((SELECT 1 UNION ALL SELECT n + 1 FROM sales WHERE n < 3)) "
+                     "SELECT * FROM sales"), "sales") is False
+    assert refs(rec("SELECT 1 UNION ALL SELECT n FROM main.sales"), "sales") is True
+    assert refs(rec("SELECT 1 UNION ALL WITH x AS (SELECT n FROM sales) SELECT n FROM x"), "sales") is False
+    assert refs(rec("SELECT * FROM (WITH sales AS (SELECT 1 AS n) SELECT * FROM sales) q "
+                    "UNION ALL SELECT n FROM sales"), "sales") is False
+    assert refs(rec("SELECT * FROM (WITH x AS (SELECT 1 AS n) SELECT n FROM x, sales) q "
+                    "UNION ALL SELECT n FROM sales WHERE FALSE"), "sales") is True
+
+    sid = "p1a_rec_anchor"
+    con = _session(sid).get_duckdb_conn()
+    con.execute("CREATE TABLE sales (old_amount DOUBLE, order_date DATE)")
+    con.execute("INSERT INTO sales SELECT i::DOUBLE, DATE '2024-01-01' FROM range(1, 13) t(i)")
+    _dated_base(con, "src", "2024-02-01")
+    con.execute("CREATE VIEW provider AS SELECT amount, order_date FROM src")
+    con.execute("CREATE TEMP VIEW sales AS SELECT amount, order_date FROM provider")
+    con.execute("CREATE VIEW a_detail AS WITH RECURSIVE sales(amount, order_date) AS ("
+                "SELECT amount, order_date FROM sales UNION ALL "
+                "SELECT amount, order_date FROM sales WHERE FALSE) SELECT amount, order_date FROM sales")
+    resp = _discover(sid, "a_detail")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["periods"]["current_start"] == "2024-02-01"
+    assert _ext_access(con) is True
+
+
+def test_recursive_cte_using_key_syntax_recognized_and_scoped():
+    from app.operators.business_report import _view_body_refs_unqualified as refs
+
+    def body(sql):
+        return f"CREATE VIEW detail_view AS {sql}"
+
+    rb = "SELECT id, amount FROM src UNION SELECT id, amount FROM sales WHERE FALSE"
+    assert refs(body(f"WITH RECURSIVE sales(id, amount, order_date) USING KEY (id) AS ({rb}) "
+                     "SELECT * FROM sales"), "sales") is False
+    assert refs(body(f"WITH RECURSIVE sales USING KEY (id) AS ({rb}) SELECT * FROM sales"), "sales") is False
+    assert refs(body(f"WITH RECURSIVE sales(id, amount) USING KEY (id) AS MATERIALIZED ({rb}) "
+                     "SELECT * FROM sales"), "sales") is False
+    assert refs(body(f"WITH RECURSIVE sales(id, amount) USING KEY (id) AS NOT MATERIALIZED ({rb}) "
+                     "SELECT * FROM sales"), "sales") is False
+    assert refs(body("WITH RECURSIVE sales(id, amount) USING KEY (id) AS ("
+                     "SELECT id, amount FROM src UNION SELECT id, amount FROM recurring.sales) "
+                     "SELECT * FROM sales"), "sales") is False
+    assert refs(body(f"WITH RECURSIVE a(id, amount) USING KEY (id) AS ({rb.replace('sales', 'a')}), "
+                     f"sales(id, amount) USING KEY (id, amount) AS ({rb}) SELECT * FROM a, sales"),
+                "sales") is False
+    assert refs(body("WITH sales USING KEY (id) AS (SELECT id, amount FROM src) SELECT * FROM sales"),
+                "sales") is False
+    assert refs(body("WITH RECURSIVE sales(id, amount) USING KEY (id) AS ("
+                     "SELECT id, amount FROM sales UNION SELECT id, amount FROM sales WHERE FALSE) "
+                     "SELECT * FROM sales"), "sales") is True
+
+    sid = "p1a_using_key_a"
+    con = _session(sid).get_duckdb_conn()
+    _dated_base(con, "sales", "2024-01-01")
+    con.execute("CREATE TABLE src (id INTEGER, amount DOUBLE, order_date DATE)")
+    con.execute("INSERT INTO src SELECT i, i::DOUBLE, DATE '2024-02-01' FROM range(1, 13) t(i)")
+    con.execute("CREATE VIEW detail_uk AS WITH RECURSIVE sales(id, amount, order_date) USING KEY (id) AS ("
+                "SELECT id, amount, order_date FROM src UNION "
+                "SELECT id, amount, order_date FROM sales WHERE FALSE) SELECT amount, order_date FROM sales")
+    con.execute("CREATE TEMP VIEW sales AS SELECT amount, order_date FROM detail_uk")
+    for name in ("detail_uk", "sales"):
+        resp = _discover(sid, name)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["periods"]["current_start"] == "2024-02-01"
+
+    sid = "p1a_using_key_b"
+    con = _session(sid).get_duckdb_conn()
+    con.execute("CREATE TABLE sales (old_amount DOUBLE, order_date DATE)")
+    con.execute("INSERT INTO sales SELECT i::DOUBLE, DATE '2024-01-01' FROM range(1, 13) t(i)")
+    con.execute("CREATE TABLE src (id INTEGER, amount DOUBLE, order_date DATE)")
+    con.execute("INSERT INTO src SELECT i, i::DOUBLE, DATE '2024-02-01' FROM range(1, 13) t(i)")
+    con.execute("CREATE VIEW provider AS SELECT id, amount, order_date FROM src")
+    con.execute("CREATE TEMP VIEW sales AS SELECT id, amount, order_date FROM provider")
+    con.execute("CREATE VIEW a_detail_uk AS WITH RECURSIVE sales(id, amount, order_date) USING KEY (id) AS ("
+                "SELECT id, amount, order_date FROM sales UNION "
+                "SELECT id, amount, order_date FROM sales WHERE FALSE) SELECT amount, order_date FROM sales")
+    resp = _discover(sid, "a_detail_uk")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["periods"]["current_start"] == "2024-02-01"
+    assert _ext_access(con) is True
