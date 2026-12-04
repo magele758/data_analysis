@@ -384,6 +384,9 @@ def test_auto_budget_exhausted_records_selected_order_in_candidates(monkeypatch)
     assert selection["budget_exhausted"] is True
     assert 1 <= len(selection["candidates"]) < len(ts._ARIMA_GRID)
     assert selection["selected_order"] in [row["order"] for row in selection["candidates"]]
+    text = " ".join(_notes).lower()
+    assert "stopped exploring the remaining" in text
+    assert "final candidate" not in text
 
 
 def test_auto_budget_exhausted_surfaces_in_forecast(con, monkeypatch):
@@ -639,7 +642,8 @@ def test_last_candidate_that_crosses_deadline_marks_budget_exhausted(con, monkey
             return 4.0
         if index in (last_pre + 1, last_pre + 2):
             return 6.0
-        return 100.0
+        # The holdout search on the training window stays inside its own budget.
+        return 0.0
 
     def instant(series, order):
         spec = tuple(order)
@@ -659,6 +663,11 @@ def test_last_candidate_that_crosses_deadline_marks_budget_exhausted(con, monkey
     text = " ".join(result["evidence"]["caveats"]).lower()
     assert "budget_exhausted" in text
     assert "after fitting" in text
+    assert "all 17 candidates were evaluated" in text
+    assert "final candidate" in text
+    assert "stopped exploring" not in text
+    assert "remaining candidates were not explored" not in text
+    assert "stopped early" not in text
 
 
 def test_null_time_key_is_kept_on_weekly_series(con):
@@ -755,3 +764,108 @@ async def test_mcp_call_tool_matches_rest_for_nondefault_args(con, monkeypatch):
     assert [row["order"] for row in forecast["order_selection"]["candidates"]] == [
         row["order"] for row in rest["order_selection"]["candidates"]
     ]
+
+
+def test_numeric_time_column_with_null_is_kept_and_reported(con):
+    con.execute("CREATE OR REPLACE TABLE p2a_num_null (day INTEGER, sales DOUBLE)")
+    payload = ", ".join(f"({index + 1}, {float(index + 1)})" for index in range(12))
+    con.execute(f"INSERT INTO p2a_num_null VALUES {payload}")
+    con.execute("INSERT INTO p2a_num_null VALUES (NULL, 999)")
+    result = run_timeseries_forecast(SID, "p2a_num_null", "day", "sales", horizon=2)
+    assert result["calendar"]["status"] == "irregular"
+    assert result["calendar"]["unparseable_time_rows"] == 1
+    assert result["evidence"]["rows_used"] == 13
+    assert 999.0 in [row["value"] for row in result["historical_preview"]]
+    caveat = " ".join(result["evidence"]["caveats"]).lower()
+    assert "null or unparseable" in caveat
+
+    # No NULL: numeric keys stay not_a_date, unchanged.
+    _insert_index(con, "p2a_num_clean", [(index + 1, float(index + 2)) for index in range(12)])
+    clean = run_timeseries_forecast(SID, "p2a_num_clean", "day", "sales", horizon=2)
+    assert clean["calendar"]["status"] == "not_a_date"
+    assert "unparseable_time_rows" not in clean["calendar"]
+
+
+def test_duplicate_null_and_invalid_time_keys_are_counted_per_row(con):
+    start = pd.Timestamp("2024-01-03")
+    days = [start + pd.Timedelta(days=7 * index) for index in range(12)]
+    _insert(con, "p2a_dup_bad", [(day.date().isoformat(), float(index + 1)) for index, day in enumerate(days)])
+    con.execute("INSERT INTO p2a_dup_bad VALUES (NULL, 101), (NULL, 102), ('bad', 103), ('bad', 104)")
+    result = run_timeseries_forecast(SID, "p2a_dup_bad", "day", "sales", horizon=2)
+    assert result["calendar"]["status"] == "irregular"
+    assert result["calendar"]["unparseable_time_rows"] == 4
+    assert result["evidence"]["rows_used"] == 16
+    assert "4 time key(s) are null or unparseable" in " ".join(result["evidence"]["caveats"])
+
+    # The spine helper counts raw rows through row_count, not GROUP BY buckets.
+    frame = pd.DataFrame({
+        "week": days + [pd.NaT, "bad"],
+        "val": [float(index + 1) for index in range(12)] + [203.0, 207.0],
+        "row_count": [1] * 12 + [2, 2],
+    })
+    _vals, report = _calendar_spine(frame, "week")
+    assert report["unparseable_time_rows"] == 4
+
+
+def test_unparseable_time_rows_keep_all_raw_observations_while_clean_series_still_groups(con):
+    # Two rows share one valid date: GROUP BY still merges them when no key is bad.
+    rows = [(f"2024-02-{day:02d}", float(day)) for day in range(1, 13)]
+    _insert(con, "p2a_group_clean", rows + [("2024-02-12", 5.0)])
+    clean = run_timeseries_forecast(SID, "p2a_group_clean", "day", "sales", horizon=2)
+    assert clean["calendar"]["status"] == "ok"
+    assert clean["evidence"]["rows_used"] == 12
+    assert len(clean["evidence"]["sql"]) == 1
+
+
+def test_holt_holdout_nonconvergence_reaches_holdout_and_top_level_caveats(con, monkeypatch):
+    full_len = 30
+    real_es = ts.ExponentialSmoothing
+
+    class FakeHolt:
+        def __init__(self, endog, *args, **kwargs):
+            self._n = len(endog)
+            self._model = real_es(endog, *args, **kwargs)
+
+        def fit(self, *args, **kwargs):
+            return _Proxy(self._model.fit(*args, **kwargs), self._n >= full_len)
+
+    monkeypatch.setattr(ts, "ExponentialSmoothing", FakeHolt)
+    _insert_index(con, "p2a_holt_conv", [(index + 1, 10.0 + index + (index % 3)) for index in range(full_len)])
+    result = run_timeseries_forecast(SID, "p2a_holt_conv", "day", "sales", horizon=2, model_type="holt")
+    holdout = result["holdout"]
+    assert holdout["status"] == "ok"
+    assert holdout["converged"] is False
+    assert "converged=false" in holdout["caveat"]
+    assert "Holt" in holdout["caveat"]
+    top = " ".join(result["evidence"]["caveats"])
+    assert "converged=false" in top
+    assert "Holt" in top
+
+
+def test_holdout_fallback_failure_keeps_training_selection_notes(con, monkeypatch):
+    full_len = 30
+    clock = {"now": 0.0}
+
+    def fake_fit(series, order):
+        if len(series) >= full_len:
+            fit = _InstantForecast(tuple(order))
+            return fit, fit.aic, True, []
+        clock["now"] += 10.0
+        return None, None, False, ["ConvergenceWarning: simulated training-window failure"]
+
+    monkeypatch.setattr(ts, "_now", lambda: clock["now"])
+    monkeypatch.setattr(ts, "_fit_arima", fake_fit)
+    _insert_index(con, "p2a_holdout_fail", [(index + 1, 10.0 + index + (index % 3)) for index in range(full_len)])
+    result = run_timeseries_forecast(SID, "p2a_holdout_fail", "day", "sales", horizon=2, order="auto")
+    holdout = result["holdout"]
+    assert holdout["status"] == "failed"
+    assert holdout["converged"] is False
+    assert holdout["holdout_budget_exhausted"] is True
+    notes = " ".join(holdout["selection_notes"])
+    assert "ConvergenceWarning" in notes
+    assert "budget_exhausted=true" in notes
+    assert "ConvergenceWarning" in holdout["caveat"]
+    assert "budget_exhausted=true" in holdout["caveat"]
+    top = " ".join(result["evidence"]["caveats"])
+    assert "ConvergenceWarning" in top
+    assert "budget_exhausted=true" in top

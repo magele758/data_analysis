@@ -52,7 +52,7 @@ def run_timeseries_forecast(
     clock = Stopwatch()
     val_ref = safe_ident(value_col)
     sql = f"""
-    SELECT {safe_ident(time_col)}, SUM({val_ref}) AS val
+    SELECT {safe_ident(time_col)}, SUM({val_ref}) AS val, COUNT(*) AS row_count
     FROM {safe_table_ref(dataset_name)}
     WHERE {val_ref} IS NOT NULL
     GROUP BY 1
@@ -60,6 +60,17 @@ def run_timeseries_forecast(
     """
     df = con.execute(sql).df()
     vals, raw_vals, calendar = _calendar_spine_full(df, time_col, gap_policy)
+    sql_used = [sql]
+    if int(calendar.get("unparseable_time_rows", 0) or 0) > 0:
+        # GROUP BY would merge NULL / identical invalid keys and shrink the series.
+        raw_sql = (
+            f"SELECT {val_ref} AS val FROM {safe_table_ref(dataset_name)} "
+            f"WHERE {val_ref} IS NOT NULL ORDER BY {safe_ident(time_col)} ASC NULLS LAST"
+        )
+        raw_df = con.execute(raw_sql).df()
+        vals = np.asarray(raw_df["val"].values, dtype=float)
+        raw_vals = vals
+        sql_used.append(raw_sql)
     rows_scanned = int(con.execute(f"SELECT COUNT(*) FROM {safe_table_ref(dataset_name)}").fetchone()[0])
 
     if len(vals) < 10:
@@ -119,7 +130,7 @@ def run_timeseries_forecast(
     )
     if holdout.get("holdout_budget_exhausted"):
         selection_notes.append(
-            "Holdout order search on the training window stopped early because the time budget was exhausted."
+            "Holdout order search on the training window exhausted the time budget (budget_exhausted=true); see holdout.selection_notes for how many candidates were evaluated."
         )
     if order == "auto" and model_type.lower() == "arima":
         caveats = [
@@ -176,7 +187,7 @@ def run_timeseries_forecast(
         "evidence": evidence(
             operator="timeseries_forecast",
             method=model_type,
-            sql=[sql],
+            sql=sql_used,
             rows_scanned=rows_scanned,
             rows_used=int(len(vals)),
             duration_ms=clock.ms(),
@@ -210,12 +221,25 @@ def _calendar_spine_full(df, time_col: str, gap_policy: str = "zero"):
     observed = np.asarray(df["val"].values, dtype=float)
     report = {"status": "not_a_date", "missing_periods": None, "seasonal_period": None, "step": None}
     series = df[time_col]
+    has_counts = "row_count" in df.columns
+
+    def _bad_rows(mask) -> int:
+        # Rows are counted from the raw table, not from GROUP BY buckets.
+        if has_counts:
+            return int(df.loc[mask, "row_count"].sum())
+        return int(mask.sum())
+
     if pd.api.types.is_numeric_dtype(series):
+        null_mask = series.isna()
+        if bool(null_mask.any()):
+            report["status"] = "irregular"
+            report["unparseable_time_rows"] = _bad_rows(null_mask)
         return observed, observed, report
     parsed = pd.to_datetime(series, errors="coerce")
     # Any null or unparseable time key blocks a regular spine. Dropping those
     # rows and then reporting status=ok would hide the original values.
-    unparseable_time_rows = int(parsed.isna().sum())
+    bad_mask = parsed.isna()
+    unparseable_time_rows = _bad_rows(bad_mask) if bool(bad_mask.any()) else 0
     if unparseable_time_rows > 0:
         report["status"] = "irregular"
         report["unparseable_time_rows"] = unparseable_time_rows
@@ -340,8 +364,15 @@ def _fit_arima(series, order: Tuple[int, int, int]):
     return fitted, aic_value, converged, notes
 
 
-def _select_arima_order(series, mode: str, budget_s: float = _ORDER_BUDGET_S):
-    notes: List[str] = []
+def _select_arima_order(
+    series,
+    mode: str,
+    budget_s: float = _ORDER_BUDGET_S,
+    notes_out: Optional[List[str]] = None,
+):
+    """Pick an ARIMA order. ``notes_out`` receives every note in place, so the
+    caller still has them when the search raises ValueError."""
+    notes: List[str] = notes_out if notes_out is not None else []
     if mode == "fixed":
         fitted, aic, converged, fit_notes = _fit_arima(series, _FIXED_ORDER)
         notes.extend(_convergence_notes(_FIXED_ORDER, fit_notes))
@@ -367,16 +398,27 @@ def _select_arima_order(series, mode: str, budget_s: float = _ORDER_BUDGET_S):
     deadline = _now() + budget_s
     budget_exhausted = False
 
-    def _mark_budget(spec: Tuple[int, int, int], when: str) -> None:
-        nonlocal budget_exhausted
-        budget_exhausted = True
-        notes.append(
-            f"budget_exhausted=true {when} order {list(spec)}; remaining candidates were not explored."
-        )
+    total = len(_ARIMA_GRID)
+    remaining_after_budget = 0
 
-    for spec in _ARIMA_GRID:
+    def _mark_budget(spec: Tuple[int, int, int], when: str, remaining: int) -> None:
+        nonlocal budget_exhausted, remaining_after_budget
+        budget_exhausted = True
+        remaining_after_budget = remaining
+        if remaining > 0:
+            notes.append(
+                f"budget_exhausted=true {when} order {list(spec)}; "
+                f"stopped exploring the remaining {remaining} of {total} candidates."
+            )
+        else:
+            notes.append(
+                f"budget_exhausted=true {when} order {list(spec)}; all {total} candidates were "
+                f"evaluated, only the final candidate's fit ran past the {budget_s:.0f}s budget."
+            )
+
+    for idx, spec in enumerate(_ARIMA_GRID):
         if _now() >= deadline:
-            _mark_budget(spec, "before fitting")
+            _mark_budget(spec, "before fitting", total - idx)
             break
         fitted, aic, converged, fit_notes = _fit_arima(series, spec)
         fitted_by_order[spec] = fitted
@@ -385,7 +427,7 @@ def _select_arima_order(series, mode: str, budget_s: float = _ORDER_BUDGET_S):
         # After every candidate, including the last. A fit that starts inside
         # the 5s budget and finishes past the deadline still sets the flag.
         if _now() >= deadline:
-            _mark_budget(spec, "after fitting")
+            _mark_budget(spec, "after fitting", total - (idx + 1))
             break
     finite_converged = [row for row in candidates if row["converged"] and row["aic"] is not None]
     finite_any = [row for row in candidates if row["aic"] is not None]
@@ -429,7 +471,7 @@ def _select_arima_order(series, mode: str, budget_s: float = _ORDER_BUDGET_S):
             candidates.append(chosen)
         reason = (
             "the time budget was exhausted and no evaluated candidate was usable"
-            if budget_exhausted
+            if budget_exhausted and remaining_after_budget > 0
             else "no candidate produced a finite AIC"
         )
         notes.append(
@@ -438,16 +480,24 @@ def _select_arima_order(series, mode: str, budget_s: float = _ORDER_BUDGET_S):
             "the fallback is recorded in candidates."
         )
     if budget_exhausted:
+        if remaining_after_budget > 0:
+            lead = (
+                f"Search is constrained by a {budget_s:.0f}s budget; after the deadline it stopped "
+                f"exploring the remaining {remaining_after_budget} candidates"
+            )
+        else:
+            lead = (
+                f"Search is constrained by a {budget_s:.0f}s budget; all {total} candidates were "
+                "evaluated and only the final candidate's fit ran past the deadline"
+            )
         if chosen.get("fallback"):
             notes.append(
-                f"Search is constrained by a {budget_s:.0f}s budget; after the deadline it stopped "
-                "exploring remaining candidates. No valid order had been evaluated, so it fell back "
+                f"{lead}. No valid order had been evaluated, so it fell back "
                 "to fixed order (1, 1, 1) (budget_exhausted=true)."
             )
         else:
             notes.append(
-                f"Search is constrained by a {budget_s:.0f}s budget; after the deadline it stopped "
-                "exploring remaining candidates and selected the best valid order already evaluated "
+                f"{lead}. It selected the best valid order already evaluated "
                 f"{chosen['order']} (budget_exhausted=true)."
             )
     failed = sum(1 for row in candidates if not row["converged"])
@@ -547,10 +597,26 @@ def _holdout_comparison(
     holdout_budget_exhausted = False
     holdout_converged: Optional[bool] = None
     selection_notes: List[str] = []
+
+    def _failed(reason: str) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "status": "failed",
+            "reason": reason,
+            "converged": False,
+            "holdout_budget_exhausted": holdout_budget_exhausted,
+            "selection_notes": list(selection_notes),
+        }
+        alerts = _holdout_alerts(False, selection_notes)
+        if alerts:
+            out["caveat"] = " ".join(alerts)
+        return out
+
     try:
         if model_type.lower() == "arima":
             if order_mode == "auto":
-                fitted, selection, selection_notes = _select_arima_order(train, "auto")
+                fitted, selection, _ = _select_arima_order(
+                    train, "auto", notes_out=selection_notes
+                )
                 holdout_order = selection["selected_order"]
                 holdout_budget_exhausted = bool(selection.get("budget_exhausted"))
                 holdout_converged = _mle_converged(fitted)
@@ -559,11 +625,7 @@ def _holdout_comparison(
                 holdout_order = [int(part) for part in selected_order]
                 selection_notes = _convergence_notes(tuple(selected_order), fit_notes)
                 if fitted is None:
-                    return {
-                        "status": "failed",
-                        "reason": "; ".join(fit_notes),
-                        "selection_notes": selection_notes,
-                    }
+                    return _failed("; ".join(fit_notes))
                 holdout_converged = bool(_mle_converged(fitted))
             pred = np.asarray(fitted.forecast(hold), dtype=float)
         else:
@@ -575,7 +637,10 @@ def _holdout_comparison(
                 )
             pred = np.asarray(fitted.forecast(hold), dtype=float)
     except Exception as exc:
-        return {"status": "failed", "reason": str(exc)}
+        holdout_budget_exhausted = holdout_budget_exhausted or any(
+            "budget_exhausted=true" in note for note in selection_notes
+        )
+        return _failed(str(exc))
     seasonal = None
     if seasonal_period and 1 < seasonal_period <= len(train):
         seasonal = np.array([
