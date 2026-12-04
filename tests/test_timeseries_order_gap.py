@@ -601,3 +601,157 @@ def test_invalid_order_and_gap_policy_are_rejected(con):
         run_timeseries_forecast(SID, "p2a_bad_args", "day", "sales", order="bic")
     with pytest.raises(ValueError, match="gap_policy must be"):
         run_timeseries_forecast(SID, "p2a_bad_args", "day", "sales", gap_policy="drop")
+
+
+class _InstantForecast:
+    """Stand-in fit so the budget clock can be scripted without a real MLE."""
+
+    def __init__(self, order):
+        self.aic = float(100 - order[0] + order[1] + order[2])
+        self.mle_retvals = {"converged": True}
+
+    def forecast(self, steps):
+        return np.ones(int(steps))
+
+    def get_forecast(self, steps):
+        steps = int(steps)
+
+        class _Result:
+            predicted_mean = np.ones(steps)
+
+            def conf_int(self, alpha=0.05):
+                return np.column_stack([np.zeros(steps), np.full(steps, 2.0)])
+
+        return _Result()
+
+
+def test_last_candidate_that_crosses_deadline_marks_budget_exhausted(con, monkeypatch):
+    """The last grid candidate starts at t=4s and finishes at t=6s, past the 5s budget."""
+    state = {"n": 0}
+    last_pre = 2 * len(ts._ARIMA_GRID)
+
+    def clock():
+        state["n"] += 1
+        index = state["n"]
+        if index == 1 or index < last_pre:
+            return 0.0
+        if index == last_pre:
+            return 4.0
+        if index in (last_pre + 1, last_pre + 2):
+            return 6.0
+        return 100.0
+
+    def instant(series, order):
+        spec = tuple(order)
+        return _InstantForecast(spec), _InstantForecast(spec).aic, True, []
+
+    monkeypatch.setattr(ts, "_now", clock)
+    monkeypatch.setattr(ts, "_fit_arima", instant)
+    _insert_index(con, "p2a_budget_cross", [(index + 1, 10.0 + index) for index in range(30)])
+    result = run_timeseries_forecast(
+        SID, "p2a_budget_cross", "day", "sales", horizon=2, order="auto"
+    )
+    selection = result["order_selection"]
+    assert selection["budget_exhausted"] is True
+    assert [row["order"] for row in selection["candidates"]] == [list(spec) for spec in ts._ARIMA_GRID]
+    assert selection["selected_order"] in [row["order"] for row in selection["candidates"]]
+    assert selection["candidates"][-1].get("fallback") is not True
+    text = " ".join(result["evidence"]["caveats"]).lower()
+    assert "budget_exhausted" in text
+    assert "after fitting" in text
+
+
+def test_null_time_key_is_kept_on_weekly_series(con):
+    start = pd.Timestamp("2024-01-03")
+    days = [start + pd.Timedelta(days=7 * index) for index in range(12)]
+    frame = pd.DataFrame({
+        "week": days + [pd.NaT],
+        "val": [float(index + 1) for index in range(12)] + [999.0],
+    })
+    values, report = _calendar_spine(frame, "week", gap_policy="zero")
+    assert report["status"] == "irregular"
+    assert report["unparseable_time_rows"] == 1
+    assert len(values) == 13
+    assert 999.0 in values
+
+    _insert(con, "p2a_null_time", [(day.date().isoformat(), float(index + 1)) for index, day in enumerate(days)])
+    con.execute("INSERT INTO p2a_null_time VALUES (NULL, 999)")
+    result = run_timeseries_forecast(SID, "p2a_null_time", "day", "sales", horizon=2)
+    assert result["calendar"]["status"] == "irregular"
+    assert result["calendar"]["unparseable_time_rows"] == 1
+    assert result["evidence"]["rows_used"] == 13
+    assert 999.0 in [row["value"] for row in result["historical_preview"]]
+    caveat = " ".join(result["evidence"]["caveats"]).lower()
+    assert "null or unparseable" in caveat
+    assert "no regular calendar spine" in caveat
+
+
+def test_holdout_nonconvergence_is_recorded_for_fixed_and_auto(con, monkeypatch):
+    full_len = 40
+    monkeypatch.setattr(ts, "_ARIMA_GRID", ((1, 0, 0), (0, 1, 0), (1, 1, 1)))
+    monkeypatch.setattr(
+        ts,
+        "ARIMA",
+        _wrapped_arima(lambda endog, _order: len(np.asarray(endog)) >= full_len),
+    )
+    _insert_index(con, "p2a_holdout_conv", [(index + 1, float(index + 2)) for index in range(full_len)])
+    alert = "holdout fit reports mle_retvals converged=false"
+    for mode in ("fixed", "auto"):
+        result = run_timeseries_forecast(
+            SID, "p2a_holdout_conv", "day", "sales", horizon=2, order=mode
+        )
+        holdout = result["holdout"]
+        assert holdout["status"] == "ok"
+        assert holdout["converged"] is False
+        assert alert in holdout["caveat"]
+        assert alert in " ".join(result["evidence"]["caveats"])
+        assert all(row["converged"] for row in result["order_selection"]["candidates"])
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.mark.anyio
+async def test_mcp_call_tool_matches_rest_for_nondefault_args(con, monkeypatch):
+    from fastmcp import Client
+
+    from app.mcp_server import mcp
+
+    days = pd.date_range("2024-08-01", periods=36, freq="D")
+    rows = [
+        (day.date().isoformat(), 40.0 + index)
+        for index, day in enumerate(days)
+        if index != 9
+    ]
+    _insert(con, "p2a_mcp_call", rows)
+    payload = {
+        "session_id": SID,
+        "dataset_name": "p2a_mcp_call",
+        "time_col": "day",
+        "value_col": "sales",
+        "horizon": 3,
+        "model_type": "arima",
+        "order": "auto",
+        "gap_policy": "interpolate",
+    }
+    client = _rest_client(monkeypatch)
+    response = client.post("/api/v1/tools/timeseries", json=payload)
+    assert response.status_code == 200, response.text
+    rest = response.json()["statistics"]
+    assert rest["order_selection"]["mode"] == "auto"
+    assert rest["calendar"]["gap_policy"] == "interpolate"
+
+    async with Client(mcp) as mcp_client:
+        result = await mcp_client.call_tool("timeseries_forecast", payload)
+    body = json.loads(result.content[0].text)
+    assert body["status"] == "success"
+    forecast = body["forecast"]
+    assert forecast["selected_order"] == rest["selected_order"]
+    assert forecast["forecasts"] == rest["forecasts"]
+    assert forecast["calendar"] == rest["calendar"]
+    assert forecast["holdout"] == rest["holdout"]
+    assert [row["order"] for row in forecast["order_selection"]["candidates"]] == [
+        row["order"] for row in rest["order_selection"]["candidates"]
+    ]

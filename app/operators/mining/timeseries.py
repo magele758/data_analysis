@@ -145,12 +145,19 @@ def run_timeseries_forecast(
             caveats.append(
                 f"Calendar has no missing {step} periods; gap_policy=error did not fill gaps."
             )
+    elif calendar.get("unparseable_time_rows"):
+        caveats.append(
+            f"{int(calendar['unparseable_time_rows'])} time key(s) are null or unparseable, so no regular calendar spine was built and every observation was kept as observed."
+        )
     elif calendar.get("off_grid_points"):
         caveats.append(
             f"{calendar['off_grid_points']} observation(s) fall off the {calendar.get('step')} grid, so no spine was built and every observation was kept as observed. Gaps were not counted."
         )
     else:
         caveats.append("Time column is not a regular calendar. Gaps were not counted and no calendar spine was built.")
+    for alert in _holdout_alerts(holdout.get("converged"), holdout.get("selection_notes") or []):
+        if alert not in caveats:
+            caveats.append(alert)
     if holdout.get("beats_naive") is False:
         caveats.append("ARIMA does not beat the last-value naive forecast on this holdout.")
     if holdout.get("beats_seasonal_naive") is False:
@@ -192,7 +199,9 @@ def _calendar_spine_full(df, time_col: str, gap_policy: str = "zero"):
     treated in ``model_values``. ``raw_spine`` keeps gaps as NaN so holdout
     scoring never sees values filled from the future. Observations that miss
     the grid are never dropped: the series stays as observed and the report is
-    ``irregular``.
+    ``irregular``. A null or unparseable time key is the same kind of failure:
+    ``unparseable_time_rows`` counts them, every original value is kept, and
+    the report is ``irregular`` instead of a spine that silently dropped them.
     """
     if gap_policy not in _GAP_POLICIES:
         raise ValueError(
@@ -204,7 +213,12 @@ def _calendar_spine_full(df, time_col: str, gap_policy: str = "zero"):
     if pd.api.types.is_numeric_dtype(series):
         return observed, observed, report
     parsed = pd.to_datetime(series, errors="coerce")
-    if parsed.isna().mean() > 0.2:
+    # Any null or unparseable time key blocks a regular spine. Dropping those
+    # rows and then reporting status=ok would hide the original values.
+    unparseable_time_rows = int(parsed.isna().sum())
+    if unparseable_time_rows > 0:
+        report["status"] = "irregular"
+        report["unparseable_time_rows"] = unparseable_time_rows
         return observed, observed, report
     frame = pd.DataFrame({"t": parsed, "v": observed}).dropna(subset=["t"])
     if len(frame) < 3:
@@ -352,14 +366,27 @@ def _select_arima_order(series, mode: str, budget_s: float = _ORDER_BUDGET_S):
     candidates: List[Dict[str, Any]] = []
     deadline = _now() + budget_s
     budget_exhausted = False
+
+    def _mark_budget(spec: Tuple[int, int, int], when: str) -> None:
+        nonlocal budget_exhausted
+        budget_exhausted = True
+        notes.append(
+            f"budget_exhausted=true {when} order {list(spec)}; remaining candidates were not explored."
+        )
+
     for spec in _ARIMA_GRID:
         if _now() >= deadline:
-            budget_exhausted = True
+            _mark_budget(spec, "before fitting")
             break
         fitted, aic, converged, fit_notes = _fit_arima(series, spec)
         fitted_by_order[spec] = fitted
         candidates.append(_candidate(spec, aic, converged))
         notes.extend(_convergence_notes(spec, fit_notes))
+        # After every candidate, including the last. A fit that starts inside
+        # the 5s budget and finishes past the deadline still sets the flag.
+        if _now() >= deadline:
+            _mark_budget(spec, "after fitting")
+            break
     finite_converged = [row for row in candidates if row["converged"] and row["aic"] is not None]
     finite_any = [row for row in candidates if row["aic"] is not None]
     if finite_converged:
@@ -384,8 +411,11 @@ def _select_arima_order(series, mode: str, budget_s: float = _ORDER_BUDGET_S):
                     "Every ARIMA candidate failed to fit, including the (1, 1, 1) fallback."
                 )
             existing["fallback"] = True
+            if budget_exhausted:
+                existing["budget_exhausted"] = True
             chosen = existing
         else:
+            # One bounded fit only. Never resume the grid after the deadline.
             fitted, aic, converged, fit_notes = _fit_arima(series, _FIXED_ORDER)
             notes.extend(_convergence_notes(_FIXED_ORDER, fit_notes))
             if fitted is None:
@@ -394,19 +424,32 @@ def _select_arima_order(series, mode: str, budget_s: float = _ORDER_BUDGET_S):
                     + "; ".join(fit_notes)
                 )
             chosen = _candidate(_FIXED_ORDER, aic, converged, fallback=True)
+            if budget_exhausted:
+                chosen["budget_exhausted"] = True
             candidates.append(chosen)
         reason = (
-            "the time budget was exhausted before any candidate finished"
+            "the time budget was exhausted and no evaluated candidate was usable"
             if budget_exhausted
             else "no candidate produced a finite AIC"
         )
         notes.append(
-            f"Fell back to order [1, 1, 1] because {reason}; the fallback is recorded in candidates."
+            "Fell back to fixed order (1, 1, 1) because "
+            f"{reason}; budget_exhausted={str(bool(budget_exhausted)).lower()}; "
+            "the fallback is recorded in candidates."
         )
     if budget_exhausted:
-        notes.append(
-            f"ARIMA order search stopped after {len(candidates)} of {len(_ARIMA_GRID)} candidates because the {budget_s:.1f}s budget was exhausted (budget_exhausted=true)."
-        )
+        if chosen.get("fallback"):
+            notes.append(
+                f"Search is constrained by a {budget_s:.0f}s budget; after the deadline it stopped "
+                "exploring remaining candidates. No valid order had been evaluated, so it fell back "
+                "to fixed order (1, 1, 1) (budget_exhausted=true)."
+            )
+        else:
+            notes.append(
+                f"Search is constrained by a {budget_s:.0f}s budget; after the deadline it stopped "
+                "exploring remaining candidates and selected the best valid order already evaluated "
+                f"{chosen['order']} (budget_exhausted=true)."
+            )
     failed = sum(1 for row in candidates if not row["converged"])
     if failed:
         notes.append(
@@ -451,6 +494,21 @@ def _round_mape(value: Optional[float]) -> Optional[float]:
     return round(float(value), 4)
 
 
+def _holdout_alerts(converged: Optional[bool], selection_notes: List[str]) -> List[str]:
+    """Warnings that must land in both holdout.caveat and evidence.caveats."""
+    alerts: List[str] = []
+    if converged is False:
+        alerts.append(
+            "ConvergenceWarning: holdout fit reports mle_retvals converged=false."
+        )
+    for note in selection_notes:
+        lowered = note.lower()
+        if "converg" in lowered or "budget" in lowered or "exhausted" in lowered:
+            if note not in alerts:
+                alerts.append(note)
+    return alerts
+
+
 def _holdout_comparison(
     vals,
     model_type: str,
@@ -464,7 +522,9 @@ def _holdout_comparison(
 
     The split happens on the raw spine (gaps as NaN) before any gap filling, and
     ``order_mode='auto'`` re-selects the ARIMA order on the training window
-    only. Nothing from the holdout reaches training.
+    only. Nothing from the holdout reaches training. ``converged`` is read from
+    the holdout fit's own ``mle_retvals``. Training-window selection notes are
+    returned, and non-convergence or budget warnings are copied into ``caveat``.
     """
     vals = np.asarray(vals, dtype=float)
     raw = vals if raw_vals is None else np.asarray(raw_vals, dtype=float)
@@ -485,20 +545,34 @@ def _holdout_comparison(
     naive = np.repeat(train[-1], hold)
     holdout_order: Optional[List[int]] = None
     holdout_budget_exhausted = False
+    holdout_converged: Optional[bool] = None
+    selection_notes: List[str] = []
     try:
         if model_type.lower() == "arima":
             if order_mode == "auto":
-                fitted, selection, _notes = _select_arima_order(train, "auto")
+                fitted, selection, selection_notes = _select_arima_order(train, "auto")
                 holdout_order = selection["selected_order"]
                 holdout_budget_exhausted = bool(selection.get("budget_exhausted"))
+                holdout_converged = _mle_converged(fitted)
             else:
-                fitted, _aic, _converged, fit_notes = _fit_arima(train, tuple(selected_order))
+                fitted, _aic, _, fit_notes = _fit_arima(train, tuple(selected_order))
                 holdout_order = [int(part) for part in selected_order]
+                selection_notes = _convergence_notes(tuple(selected_order), fit_notes)
                 if fitted is None:
-                    return {"status": "failed", "reason": "; ".join(fit_notes)}
+                    return {
+                        "status": "failed",
+                        "reason": "; ".join(fit_notes),
+                        "selection_notes": selection_notes,
+                    }
+                holdout_converged = bool(_mle_converged(fitted))
             pred = np.asarray(fitted.forecast(hold), dtype=float)
         else:
             fitted = ExponentialSmoothing(train, trend="add").fit()
+            holdout_converged = _mle_converged(fitted)
+            if holdout_converged is False:
+                selection_notes.append(
+                    "ConvergenceWarning: holdout Holt exponential smoothing reports mle_retvals converged=false."
+                )
             pred = np.asarray(fitted.forecast(hold), dtype=float)
     except Exception as exc:
         return {"status": "failed", "reason": str(exc)}
@@ -536,12 +610,16 @@ def _holdout_comparison(
         caveat += f" MAPE uses only the {n_observed} of {hold} holdout points that were observed."
     if beats_seasonal is False:
         caveat += " The model does not beat the seasonal naive forecast on this holdout."
+    for alert in _holdout_alerts(holdout_converged, selection_notes):
+        caveat += " " + alert
     return {
         "status": "ok",
         "holdout_points": int(hold),
         "holdout_observed_points": n_observed,
         "holdout_selected_order": holdout_order,
         "holdout_budget_exhausted": holdout_budget_exhausted,
+        "converged": holdout_converged,
+        "selection_notes": list(selection_notes),
         "model_mape": _round_mape(model_mape),
         "naive_mape": _round_mape(naive_mape),
         "seasonal_naive_mape": _round_mape(seasonal_mape),
