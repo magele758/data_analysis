@@ -1,7 +1,6 @@
 # 任务：data-agent Wave2 后续升级（分多个 PR）+ herdr-flow 验到干净
 
-你在可见 Herdr 空间「data-agent 升级」里，工作目录是：
-`/Users/penglei/developer/self-test-grounding/data-agent-wave2`
+你在可见 Herdr 空间「data-agent 升级」里，工作目录是当前 data-agent wave2 worktree（不要把本机绝对路径写进提交）。
 当前 HEAD 必须保持基于 `origin/main` = `70ed8d8d46c13ec9557ab2a91f640218c4f80cbd`（#44/#45/#46 已合入）。本 worktree 分支名 `feat/wave2-upgrades` 只是底座，不要把它当成一个 mega-PR 推上去。
 
 ## 先分析仓库，再自己调度 herdr-flow
