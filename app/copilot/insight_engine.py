@@ -18,6 +18,7 @@ keyword bias, not full NLU.
 import copy
 import math
 import re
+import uuid
 from typing import Any, Dict, List, Optional
 
 import duckdb
@@ -58,6 +59,13 @@ def _roles(profile: Dict[str, Any]):
         elif st == SemanticType.DIMENSION_TEMPORAL.value:
             dims_time.append(name)
     return measures[:_MAX_MEASURES], dims_cat[:_MAX_DIMS], dims_time[:1]
+
+
+def _all_cat_dims(profile: Dict[str, Any]) -> List[str]:
+    cols = profile.get("columns", [])
+    reports = list(cols.values()) if isinstance(cols, dict) else cols
+    return [c.get("column_name") for c in reports
+            if c.get("semantic_type") == SemanticType.DIMENSION_CATEGORICAL.value]
 
 
 def _intent_actions(intent: Optional[str]) -> set:
@@ -147,10 +155,67 @@ def discover_insights(
     time_col: Optional[str] = None,
     max_insights: int = 8,
     outlier_method: str = "z_score",
+    dimension_joins: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Run intent-biased Analysis Actions and assemble insights + graph + story."""
+    """Run intent-biased Analysis Actions and assemble insights + graph + story.
+
+    With ``dimension_joins`` the fact table is first joined to its dimension tables into a
+    temporary, fan-out-free star table (Materializer-style ``{'dim_table','on'}`` or safe-key
+    style ``{'right_table','left_key','right_key','normalize_key'}``), the full discovery runs on
+    it, and ``source_tables`` / ``join_safety`` are reported. Without it the behavior is unchanged.
+    """
     if outlier_method not in _OUTLIER_METHODS:
         raise ValueError(f"outlier_method must be one of {list(_OUTLIER_METHODS)}, got {outlier_method!r}")
+    if dimension_joins:
+        return _discover_on_star(
+            session_id, dataset_name, dimension_joins, intent, target_metric,
+            category_col, time_col, max_insights, outlier_method,
+        )
+    return _discover(
+        session_id, dataset_name, intent, target_metric, category_col, time_col, max_insights, outlier_method,
+    )
+
+
+def _discover_on_star(session_id, dataset_name, dimension_joins, intent, target_metric,
+                      category_col, time_col, max_insights, outlier_method) -> Dict[str, Any]:
+    from app.operators.cross_table import build_star_table
+
+    sess = SessionManager().get_session(session_id)
+    if sess is None:
+        raise ValueError(f"Session '{session_id}' not found")
+    con = sess.get_duckdb_conn()
+    star = f"_star_{uuid.uuid4().hex[:10]}"
+    built = build_star_table(con, star, dataset_name, dimension_joins)
+    try:
+        result = _discover(
+            session_id, star, intent, target_metric, category_col, time_col, max_insights, outlier_method,
+            display_name=dataset_name, preferred_dims=built["dimension_columns"],
+        )
+    finally:
+        try:
+            con.execute(f'DROP TABLE IF EXISTS "{star}"')
+        except Exception:
+            pass
+    result.update(_sanitize_json({
+        "source_tables": built["source_tables"],
+        "join_safety": built["join_safety"],
+        "dimension_columns": built["dimension_columns"],
+    }))
+    return result
+
+
+def _discover(
+    session_id: str,
+    dataset_name: str,
+    intent: Optional[str],
+    target_metric: Optional[str],
+    category_col: Optional[str],
+    time_col: Optional[str],
+    max_insights: int,
+    outlier_method: str = "z_score",
+    display_name: Optional[str] = None,
+    preferred_dims: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     caveats: List[Dict[str, Any]] = []
     try:
         profile = run_eda_profile(session_id, dataset_name)
@@ -161,6 +226,10 @@ def discover_insights(
         caveats.append({"action": "eda_profile", "column": None, "error": str(exc)})
         profile = _fallback_profile(session_id, dataset_name)
     measures, dims_cat, dims_time = _roles(profile)
+    if preferred_dims:
+        # Star mode: surface dimension-table attributes first so cross-table concentration is found.
+        pref = [c for c in _all_cat_dims(profile) if c in preferred_dims]
+        dims_cat = (pref + [c for c in dims_cat if c not in pref])[:_MAX_DIMS]
     if target_metric and target_metric not in measures:
         measures = [target_metric] + measures
     cat = category_col or (dims_cat[0] if dims_cat else None)
@@ -257,14 +326,15 @@ def discover_insights(
     insights = insights[:max_insights]
     for ins in insights:
         src, params = v2_ctx.get(ins["id"], (None, {}))
-        ins["evidence_v2"] = _evidence_v2(session_id, dataset_name, ins, src, params, tcol, profile)
+        ins["evidence_v2"] = _evidence_v2(session_id, display_name or dataset_name, ins, src, params, tcol, profile)
 
-    next_actions = _build_next_actions(session_id, dataset_name, measures, cat, tcol, anomaly_measures, target_metric)
+    next_actions = _build_next_actions(session_id, display_name or dataset_name, measures, cat, tcol, anomaly_measures, target_metric)
     graph = _build_graph(insights)
-    narrative = _build_narrative(dataset_name, profile, insights, graph, intent, next_actions)
+    shown_name = display_name or dataset_name
+    narrative = _build_narrative(shown_name, profile, insights, graph, intent, next_actions)
 
     return _sanitize_json({
-        "dataset_name": dataset_name,
+        "dataset_name": shown_name,
         "intent": intent,
         "actions_run": sorted(actions),
         "total_insights": len(insights),
