@@ -1,3 +1,4 @@
+import os
 import re
 import shutil
 import tempfile
@@ -9,19 +10,41 @@ import duckdb
 import pyarrow as pa
 from app.engine.arrow_utils import ArrowUtils
 from app.config import settings
+from app.connectors.base import sql_string_literal
 
 _DATASET_NAME_RE = re.compile(r"[\x00-\x1f;\"]")
 
 class DatasetMeta:
-    def __init__(self, name: str, arrow_table: pa.Table, source_info: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        name: str,
+        arrow_table: Optional[pa.Table] = None,
+        source_info: Optional[Dict[str, Any]] = None,
+        *,
+        row_count: Optional[int] = None,
+        column_names: Optional[List[str]] = None,
+        column_types: Optional[List[str]] = None,
+        memory_bytes: Optional[int] = None,
+        storage_kind: str = "arrow_memory",
+    ):
         self.name = name
-        if isinstance(arrow_table, pa.RecordBatchReader):
+        self.storage_kind = storage_kind
+        if storage_kind in {"parquet_view", "duckdb_table", "duckdb_view"}:
+            arrow_table = None
+            memory_bytes = 0
+        elif isinstance(arrow_table, pa.RecordBatchReader):
             arrow_table = arrow_table.read_all()
         self.table = arrow_table
-        self.row_count = len(arrow_table)
-        self.column_count = len(arrow_table.schema)
-        self.column_names = arrow_table.column_names
-        self.memory_bytes = arrow_table.nbytes
+        if arrow_table is not None:
+            row_count = len(arrow_table)
+            column_names = arrow_table.column_names
+            column_types = [str(field.type) for field in arrow_table.schema]
+            memory_bytes = arrow_table.nbytes
+        self.row_count = row_count or 0
+        self.column_names = column_names or []
+        self.column_types = column_types if column_types is not None else [""] * len(self.column_names)
+        self.column_count = len(self.column_names)
+        self.memory_bytes = memory_bytes or 0
         self.loaded_at = time.time()
         self.source_info = source_info or {}
 
@@ -65,13 +88,14 @@ class _SessionConn:
 
 
 class SessionContext:
-    """Isolated in-memory session holding DuckDB connection and loaded Arrow tables."""
+    """Isolated workspace with a DuckDB connection, Arrow datasets, and local views."""
     
     def __init__(self, session_id: str):
         self.session_id = session_id
         self.created_at = time.time()
         self.last_accessed_at = time.time()
         self.datasets: Dict[str, DatasetMeta] = {}
+        self._parquet_sources: Dict[str, tuple[str, Optional[str]]] = {}
         slug = re.sub(r"[^A-Za-z0-9_-]", "_", session_id)[:12] or "sess"
         self._temp_dir = tempfile.mkdtemp(prefix=f"duckdb-{slug}-")
         self._lock = threading.Lock()
@@ -141,6 +165,170 @@ class SessionContext:
         self.touch()
         return self.datasets.get(name)
 
+    def register_parquet_view(
+        self, name: str, parquet_path: str, source_info: Optional[Dict[str, Any]] = None
+    ) -> DatasetMeta:
+        quoted_name = _quote_dataset_name(name)
+        path = os.path.realpath(parquet_path)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Parquet source for dataset {name!r} was not found")
+        with self._lock:
+            self.touch()
+            con = self.get_duckdb_conn()
+            previous = self._parquet_sources.get(name)
+            if previous is None and con.execute(
+                "SELECT 1 FROM information_schema.tables WHERE table_schema = 'main' "
+                "AND table_catalog IN (current_database(), 'temp') AND lower(table_name) = lower(?)",
+                [name],
+            ).fetchone():
+                raise ValueError(f"A workspace table or view named {name!r} already exists")
+
+            external = con.execute("SELECT current_setting('enable_external_access')").fetchone()[0]
+            backing = None
+            try:
+                if external and not any(char in path for char in "*?["):
+                    source = f"read_parquet({sql_string_literal(path)})"
+                else:
+                    backing = self._register_parquet_scan(con, path)
+                    source = _quote_dataset_name(backing)
+                meta = self._describe_table(name, source, "parquet_view", source_info)
+                con.execute(f"CREATE OR REPLACE VIEW main.{quoted_name} AS SELECT * FROM {source}")
+            except (OSError, ValueError, duckdb.Error):
+                if backing is not None:
+                    con.unregister(backing)
+                raise ValueError(f"Parquet source for dataset {name!r} could not be read") from None
+            self._parquet_sources[name] = (path, backing)
+            self.datasets[name] = meta
+            if previous and previous[1] is not None:
+                con.unregister(previous[1])
+            return meta
+
+    def restrict_external_access(self) -> None:
+        """Keep mounted Parquet views readable while disabling other external SQL access.
+
+        The caller holds the session lock for this operation and the query.
+        """
+        con = self.get_duckdb_conn()
+        if con.execute("SELECT current_setting('enable_external_access')").fetchone()[0]:
+            # An allowed_paths entry would also permit direct file scans outside
+            # the view, bypassing table endorsement. Expose only trusted scanners.
+            for name, (path, backing) in list(self._parquet_sources.items()):
+                if backing is not None:
+                    continue
+                try:
+                    backing = self._register_parquet_scan(con, path)
+                    meta = self.datasets[name]
+                    projections = ", ".join(
+                        f"CAST({_quote_identifier(column)} AS {data_type}) AS {_quote_identifier(column)}"
+                        for column, data_type in zip(meta.column_names, meta.column_types)
+                    )
+                    con.execute(
+                        f"CREATE OR REPLACE VIEW main.{_quote_dataset_name(name)} "
+                        f"AS SELECT {projections} FROM {_quote_dataset_name(backing)}"
+                    )
+                except (OSError, ValueError, duckdb.Error):
+                    if backing is not None:
+                        con.unregister(backing)
+                    continue
+                self._parquet_sources[name] = (path, backing)
+            con.execute("SET enable_external_access = false")
+
+    @staticmethod
+    def _register_parquet_scan(con, path: str) -> str:
+        from pyarrow.dataset import dataset
+
+        name = f"_parquet_{uuid.uuid4().hex}"
+        con.register(name, dataset(path, format="parquet"))
+        return name
+
+    def _describe_table(self, name, reference, storage_kind, source_info):
+        con = self.get_duckdb_conn()
+        columns = con.execute(f"DESCRIBE SELECT * FROM {reference}").fetchall()
+        rows = con.execute(f"SELECT count(*) FROM {reference}").fetchone()[0]
+        return DatasetMeta(
+            name, source_info=_redact_workspace_source(source_info), row_count=rows,
+            column_names=[column[0] for column in columns],
+            column_types=[column[1] for column in columns], storage_kind=storage_kind,
+        )
+
+    def sync_materialized_table(
+        self, name: str, source_info: Optional[Dict[str, Any]] = None,
+    ) -> Optional[DatasetMeta]:
+        """Refresh the workspace and catalog metadata for a DuckDB relation."""
+        with self._lock:
+            self.touch()
+            table = self.get_duckdb_conn().execute(
+                "SELECT table_name, table_type FROM information_schema.tables "
+                "WHERE table_schema = 'main' AND table_catalog IN (current_database(), 'temp') "
+                "AND lower(table_name) = lower(?) ORDER BY (table_catalog = 'temp') DESC",
+                [name],
+            ).fetchone()
+            if table is None:
+                return None
+            name, table_type = table
+            existing = self.datasets.get(name)
+            if table_type == "VIEW" and existing is not None and existing.storage_kind in (
+                "arrow_memory", "parquet_view"
+            ):
+                return existing
+            if any(backing == name for _, backing in self._parquet_sources.values()):
+                return None
+            return self._sync_materialized_table(name, table_type, source_info)
+
+    def _sync_materialized_table(self, name, table_type, source_info=None) -> DatasetMeta:
+        from app.catalog.meta_registry import ColumnMeta, TableAsset, get_meta_registry
+
+        storage_kind = "duckdb_view" if table_type == "VIEW" else "duckdb_table"
+        existing = self.datasets.get(name)
+        reference = "main." + _quote_identifier(name)
+        meta = self._describe_table(
+            name, reference, storage_kind,
+            existing.source_info if source_info is None and existing is not None else source_info,
+        )
+        registry = get_meta_registry(self.session_id)
+        asset = registry.get_table(name) or TableAsset(dataset_name=name, display_name=name)
+        previous_columns = {column.name: column for column in asset.columns}
+        asset.table_type = "VIEW" if table_type == "VIEW" else "TABLE"
+        asset.row_count = meta.row_count
+        asset.column_count = meta.column_count
+        asset.columns = [
+            previous_columns[col].model_copy(update={"data_type": dtype})
+            if col in previous_columns else ColumnMeta(name=col, data_type=dtype)
+            for col, dtype in zip(meta.column_names, meta.column_types)
+        ]
+        registry.register_table(asset)
+        self.datasets[name] = meta
+        return meta
+
+    def list_tables_inventory(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            self.touch()
+            tables = self.get_duckdb_conn().execute(
+                "SELECT table_name, table_type FROM information_schema.tables "
+                "WHERE table_schema = 'main' AND table_catalog IN (current_database(), 'temp') "
+                "ORDER BY table_name, (table_catalog = 'temp') DESC"
+            ).fetchall()
+            backing_tables = {backing for _, backing in self._parquet_sources.values()}
+            for name, table_type in tables:
+                if name not in self.datasets and name not in backing_tables:
+                    self._sync_materialized_table(name, table_type)
+            return [
+                {
+                    "dataset_name": meta.name,
+                    "storage_kind": meta.storage_kind,
+                    "row_count": meta.row_count,
+                    "column_count": meta.column_count,
+                    "columns": [
+                        {"name": name, "type": dtype}
+                        for name, dtype in zip(meta.column_names, meta.column_types)
+                    ],
+                    "memory_bytes": meta.memory_bytes,
+                    "loaded_at": meta.loaded_at,
+                    "source_info": meta.source_info,
+                }
+                for meta in self.datasets.values()
+            ]
+
     def execute_sql(self, sql: str, limit: Optional[int] = None) -> pa.Table:
         with self._lock:
             self.touch()
@@ -170,6 +358,7 @@ class SessionContext:
             except Exception:
                 pass
             self.datasets.clear()
+            self._parquet_sources.clear()
             shutil.rmtree(self._temp_dir, ignore_errors=True)
 
 
@@ -193,7 +382,11 @@ def _validate_dataset_name(name: str) -> str:
 
 def _quote_dataset_name(name: str) -> str:
     _validate_dataset_name(name)
-    return '"' + name + '"'
+    return _quote_identifier(name)
+
+
+def _quote_identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
 
 
 def _redact_source(source_info: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -202,6 +395,28 @@ def _redact_source(source_info: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         if key in info and isinstance(info[key], str):
             info[key] = "***"
     return info
+
+_WORKSPACE_SENSITIVE_KEYS = {
+    "connstr", "connectionstring", "password", "passwd", "dsn", "apikey", "token",
+    "accesstoken", "refreshtoken", "secret", "secretkey", "authorization", "parquetpath", "filepath",
+}
+
+
+def _redact_workspace_source(source_info: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    def redact(value):
+        if isinstance(value, dict):
+            return {
+                key: "***" if re.sub(r"[^a-z]", "", key.lower()) in _WORKSPACE_SENSITIVE_KEYS else redact(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, (tuple, list)):
+            return [redact(item) for item in value]
+        if isinstance(value, str) and re.search(r"://[^/\s]*@", value):
+            return "***"
+        return value
+
+    return ArrowUtils.json_safe_value(redact(source_info or {}))
+
 
 def _evict_session_aux_stores(
     session_id: str,

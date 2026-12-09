@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     RAY_MIN_ROWS: int = 1_000_000
     RAY_PARTITIONS: int = 0
 
+    # Shared read-only catalog manifest path (L3 multi-table workspace mounts)
+    SHARED_CATALOG_PATH: str = "data/shared_catalog.json"
+
     # Optional OpenAI-compatible endpoint for insight order. Empty keeps severity order.
     LLM_BASE_URL: str = ""
     LLM_API_KEY: str = ""

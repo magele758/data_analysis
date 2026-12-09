@@ -9,9 +9,11 @@ from app.engine.arrow_utils import ArrowUtils
 # allowing whitespace and comments in between. Plain column references such as "read_csv" pass.
 _EXTERNAL_FN = re.compile(
     r'(?:(?:"|\b)(?:read_csv|read_csv_auto|read_parquet|read_json|read_json_auto|read_blob|read_text'
-    r'|iceberg_scan|postgres_scan|mysql_scan|sqlite_scan|httpfs)(?:"|\b))(?:\s|/\*[\s\S]*?\*/|--[^\n]*(?:\n|$))*\(',
+    r'|iceberg_scan|postgres_scan|mysql_scan|sqlite_scan|httpfs|query_table)(?:"|\b))(?:\s|/\*[\s\S]*?\*/|--[^\n]*(?:\n|$))*\(',
     re.IGNORECASE,
 )
+# Backing scans registered for mounted Parquet views are internal; never addressable from SQL.
+_INTERNAL_BACKING = re.compile(r"_parquet_[a-f0-9]{32}", re.IGNORECASE)
 
 # DuckDB StatementType names that only read. WITH/DESCRIBE/SHOW/PRAGMA-introspection all
 # parse as SELECT. PIVOT/UNPIVOT parse as CREATE, so they stay out; use run_pivot_table.
@@ -49,7 +51,8 @@ def _assert_read_only(clean_sql: str) -> str:
 def _extract_referenced_tables(clean_sql: str, known_tables: list) -> list:
     found = []
     for t in known_tables:
-        pat = re.compile(r'(?:"' + re.escape(t) + r'"|\b' + re.escape(t) + r'\b)', re.IGNORECASE)
+        quoted = re.escape(t.replace('"', '""'))
+        pat = re.compile(r'(?:"' + quoted + r'"|\b' + re.escape(t) + r'\b)', re.IGNORECASE)
         if pat.search(clean_sql):
             found.append(t)
     return found
@@ -70,7 +73,11 @@ def run_duckdb_sql(
         raise ValueError(f"Session '{session_id}' not found")
 
     clean_sql = sql_query.strip().rstrip(";")
-    if _EXTERNAL_FN.search(clean_sql):
+    if (
+        _EXTERNAL_FN.search(clean_sql)
+        or _INTERNAL_BACKING.search(clean_sql)
+        or re.search(r"\bquery\s*\(", clean_sql, re.IGNORECASE)
+    ):
         raise PermissionError(
             "External table functions are forbidden in the read-only sandbox"
         )
@@ -112,7 +119,7 @@ def run_duckdb_sql(
     con = sess.get_duckdb_conn()
     with sess._lock:
         try:
-            con.execute("SET enable_external_access=false")
+            sess.restrict_external_access()
         except duckdb.Error:
             pass
         try:

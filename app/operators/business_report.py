@@ -39,8 +39,8 @@ def _find_dataset(sess, table):
     target = _ascii_lower(table)
     best, best_rank = None, None
     for idx, (key, meta) in enumerate(sess.datasets.items()):
-        if _ascii_lower(key) != target:
-            continue
+        if _ascii_lower(key) != target or getattr(meta, 'table', None) is None:
+            continue  # DuckDB-native tables/views (no Arrow table) are read through the connection
         rank = (getattr(meta, 'loaded_at', 0.0), idx)
         if best_rank is None or rank >= best_rank:
             best, best_rank = meta, rank
@@ -571,7 +571,7 @@ def _build_view_sandbox(sess, con, target):
 
         tables = con.execute('SELECT database_name, schema_name, table_name, temporary, sql FROM duckdb_tables() '
                              'WHERE NOT internal ORDER BY temporary ASC').fetchall()
-        dataset_keys = {_ascii_lower(k) for k in sess.datasets}
+        dataset_keys = {_ascii_lower(k) for k, m in sess.datasets.items() if getattr(m, 'table', None) is not None}
         persistent_main_names = {_ascii_lower(v[1]) for v in persistent if v[0] == 'main'}
         for n, (db, schema, tname, is_temp, tsql) in enumerate(tables):
             low = _ascii_lower(tname)
@@ -584,7 +584,8 @@ def _build_view_sandbox(sess, con, target):
             if is_temp and low in dataset_keys:
                 continue  # an Arrow dataset of the same name wins and is mirrored below
             _mirror_table(sb, con, db, schema, tname, is_temp, tsql, n)
-        for _, meta in sorted(((i, m) for i, m in enumerate(sess.datasets.values())),
+        for _, meta in sorted(((i, m) for i, m in enumerate(sess.datasets.values())
+                               if getattr(m, 'table', None) is not None),
                               key=lambda im: (getattr(im[1], 'loaded_at', 0.0), im[0])):
             sb.register(meta.name, meta.table)
 
