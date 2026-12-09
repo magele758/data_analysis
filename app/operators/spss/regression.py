@@ -363,7 +363,8 @@ def _find_dataset_meta(sess, con, bare_name: Optional[str]):
         return None
     datasets = getattr(sess, "datasets", None) or {}
     target = _ascii_lower(bare_name)
-    candidates = [(key, meta) for key, meta in datasets.items() if _ascii_lower(key) == target]
+    candidates = [(key, meta) for key, meta in datasets.items() if _ascii_lower(key) == target
+                  and getattr(meta, "table", None) is not None]  # DuckDB-native tables have no Arrow table
     if not candidates:
         return None
     if len(candidates) == 1:

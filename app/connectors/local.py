@@ -1,5 +1,8 @@
 import os
-from typing import Any, List, Optional
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -11,6 +14,16 @@ from app.connectors.excel_reader import FastExcelReader
 from app.engine.sql_guard import safe_columns, safe_ident, safe_predicate, safe_table_ref
 
 _SQLITE_MAGIC = b"SQLite format 3\x00"
+
+
+def slugify_sheet_name(base_dataset: str, sheet_name: str) -> str:
+    """Produce a Unicode SQL identifier for a worksheet in a dataset."""
+    base = re.sub(r"[^\w]+", "_", base_dataset).strip("_") or "dataset"
+    sheet = re.sub(r"[^\w]+", "_", sheet_name).strip("_") or "sheet"
+    if not (base[0].isalpha() or base[0] == "_"):
+        base = "_" + base
+    sheet = sheet[:63]
+    return base[:126 - len(sheet)] + "__" + sheet
 
 
 def resolve_local_path(conn_str: str) -> str:
@@ -117,10 +130,12 @@ class LocalFileConnector(BaseConnector):
 
     def _list_db_tables(self, path: str) -> List[str]:
         if _is_sqlite_file(path):
-            con = duckdb.connect(":memory:")
+            con = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
             try:
-                con.execute(f"ATTACH {_sql_path_literal(path)} AS src (TYPE SQLITE)")
-                rows = con.execute("SHOW TABLES FROM src").fetchall()
+                rows = con.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' "
+                    "AND name NOT GLOB 'sqlite_*' ORDER BY name"
+                ).fetchall()
                 return [r[0] for r in rows]
             finally:
                 con.close()
@@ -130,6 +145,21 @@ class LocalFileConnector(BaseConnector):
             return [r[0] for r in rows]
         finally:
             con.close()
+
+    def fetch_all_sheets_to_arrow(self, limit: Optional[int] = None) -> List[Tuple[str, pa.Table]]:
+        """Read each populated worksheet in workbook order, applying a per-sheet limit."""
+        path = _require_file(self._path())
+        if _extension(path) != ".xlsx":
+            raise ValueError("Reading all sheets requires an .xlsx workbook")
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be >= 0")
+        sheets = []
+        read_limit = None if limit is None else max(1, limit)
+        for name in FastExcelReader.list_sheets(path):
+            table = FastExcelReader.read_xlsx_to_arrow(path, sheet_name=name, limit_rows=read_limit)
+            if table.num_rows:
+                sheets.append((name, table.slice(0, 0) if limit == 0 else table))
+        return sheets
 
     def introspect_schema(self, table_name: str) -> TableSchema:
         path = _require_file(self._path())

@@ -154,6 +154,7 @@ class InsightDiscoverRequest(BaseModel):
     time_col: Optional[str] = None
     max_insights: int = 8
     outlier_method: Literal['z_score', 'iqr', 'mad'] = 'z_score'
+    dimension_joins: Optional[List[Dict[str, Any]]] = None
 
 class RunExampleRequest(BaseModel):
     session_id: Optional[str] = None
@@ -195,6 +196,8 @@ class WideTableRequest(BaseModel):
     target_name: str
     fact_table: str
     dimension_joins: List[Dict[str, Any]]
+    allow_fanout: bool = False
+    metric_col: Optional[str] = None
 
 class AudienceExportRequest(BaseModel):
     session_id: str
@@ -592,3 +595,71 @@ class ReplayPlaybookRequest(BaseModel):
     playbook_id: str
     target_session_id: Optional[str] = None
     parameter_overrides: Dict[str, Any] = Field(default_factory=dict)
+
+
+# --- L1 / L2 / L3 Table-Level, Cross-Table & Shared Catalog Schemas ---
+
+class SourceTablesRequest(BaseModel):
+    conn_str: str
+
+
+class SharedCatalogMountRequest(BaseModel):
+    session_id: Optional[str] = None
+    dataset_names: List[str] = Field(default_factory=list, description="Shared table names to mount (empty or ['*'] mounts all available)")
+
+
+class TableGrainRequest(BaseModel):
+    session_id: str
+    dataset_name: str
+    max_combo_size: int = Field(2, ge=1, le=3)
+
+
+class DiscoverRelationsRequest(BaseModel):
+    session_id: str
+    left_table: str
+    right_table: str
+    max_candidates: int = Field(8, ge=1, le=25)
+
+
+class JoinSafetyRequest(BaseModel):
+    session_id: str
+    fact_table: str
+    dimension_joins: List[Dict[str, Any]]
+    metric_col: Optional[str] = None
+
+
+class TableReconcileRequest(BaseModel):
+    session_id: str
+    left_table: str
+    right_table: str
+    left_key: str
+    right_key: str
+    normalize_key: Literal["exact", "lower_trim", "domain"] = "exact"
+    left_metric: Optional[str] = None
+    right_metric: Optional[str] = None
+    right_select_cols: List[str] = Field(default_factory=list)
+    amount_tolerance: float = Field(0.01, ge=0, allow_inf_nan=False)
+    sample_limit: int = Field(20, ge=1, le=100)
+    materialize_matched_as: Optional[str] = None
+
+
+class CrossTableOlapRequest(BaseModel):
+    session_id: str
+    mode: Literal["key_join", "keyword_alignment"] = "key_join"
+    left_table: str
+    right_table: str
+    # For key_join mode:
+    left_key: Optional[str] = None
+    right_key: Optional[str] = None
+    normalize_key: Literal["exact", "lower_trim", "domain"] = "exact"
+    join_type: Literal["left", "inner"] = "left"
+    dimensions: List[str] = Field(default_factory=list, description="Group-by columns, optionally prefixed with 'left.' or 'right.'")
+    metrics: Dict[str, str] = Field(default_factory=dict, description="Left-grain metrics mapping column -> sum|avg|count|min|max|count_distinct")
+    left_filter_sql: Optional[str] = None
+    right_filter_sql: Optional[str] = None
+    # For keyword_alignment (demand vs supply gap) mode:
+    left_text_col: Optional[str] = None
+    right_text_col: Optional[str] = None
+    left_weight_col: Optional[str] = None
+    topics: List[Dict[str, Any]] = Field(default_factory=list, description="List of {'topic': str, 'keywords': List[str]}; auto-extracted from left_text_col if empty")
+    limit: int = Field(50, ge=1, le=500)

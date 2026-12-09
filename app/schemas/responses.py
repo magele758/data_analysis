@@ -1,5 +1,5 @@
 from typing import List, Dict, Any, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 OUTLIER_EVALUABLE_DOC = (
     "Outlier endpoints (z_score/iqr/mad/isolation_forest) return evaluable=false when there are no non-null rows "
@@ -167,6 +167,9 @@ class InsightDiscoverResponse(BaseModel):
     caveats: List[Dict[str, Any]]
     ranking_method: str
     ranking_caveat: Optional[str] = None
+    source_tables: Optional[List[str]] = None
+    join_safety: Optional[Dict[str, Any]] = None
+    dimension_columns: Optional[List[str]] = None
 
 
 class ReportDiscoverResponse(BaseModel):
@@ -197,3 +200,184 @@ class QualitySuiteResponse(BaseModel):
             "rules carry a message; counts and percents only, never cell sample values."
         ),
     )
+
+
+# Cross-table and multi-table workspace payloads.
+# Routes return the operator dict directly, so these models document the contract
+# and keep additional operator keys (extra="allow").
+
+
+class SourceTablesResponse(BaseModel):
+    """POST /api/v1/sources/tables and MCP list_source_tables.
+
+    Excel workbooks return sheet names. Databases return user tables.
+    A single CSV, Parquet, or JSON file returns its file name.
+    """
+
+    model_config = ConfigDict(extra="allow")
+    tables: List[str]
+    count: int
+
+
+class SessionTablesResponse(BaseModel):
+    """GET /api/v1/session/{session_id}/tables and MCP list_session_datasets.
+
+    Includes Arrow memory tables, DuckDB tables and views produced by wide/clean/DAG
+    materialization, and zero-copy Parquet views (storage_kind parquet_view, memory_bytes 0).
+    """
+
+    model_config = ConfigDict(extra="allow")
+    session_id: str
+    tables: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class SharedCatalogResponse(BaseModel):
+    """GET /api/v1/catalog/shared and MCP list_shared_catalog. Parquet paths are omitted."""
+
+    model_config = ConfigDict(extra="allow")
+    tables: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class SharedCatalogMountResponse(BaseModel):
+    """POST /api/v1/catalog/shared/mount and MCP mount_shared_catalog.
+
+    Mounted datasets are views over Parquet, not copies in Arrow memory.
+    """
+
+    model_config = ConfigDict(extra="allow")
+    session_id: str
+    mounted: List[str] = Field(default_factory=list)
+    tables: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class MultiSheetImportResponse(BaseModel):
+    """POST /api/v1/import/file and MCP import_excel_or_csv when sheet_name is '*'.
+
+    Only an .xlsx workbook takes this shape. Each non-empty sheet is registered in the
+    same session under slugify_sheet_name(dataset_name, sheet). A single-sheet import
+    keeps the legacy body: dataset_name, column_count, columns, memory_bytes, summary.
+    """
+
+    model_config = ConfigDict(extra="allow")
+    status: str
+    session_id: str
+    imported_tables: List[Dict[str, Any]] = Field(default_factory=list)
+    row_count: int
+
+
+class TableGrainColumn(BaseModel):
+    """role is temporal, domain, identifier, measure, or attribute."""
+
+    model_config = ConfigDict(extra="allow")
+    name: str
+    type: str
+    role: str
+    non_null_count: int
+    distinct_count: int
+    null_rate: float
+
+
+class TableGrainResponse(BaseModel):
+    """POST /api/v1/tools/table-grain and MCP profile_table_grain.
+
+    table_role is fact, dimension_or_entity, periodic_snapshot, event_stream,
+    or summary_or_lookup. periodic_snapshot additivity_hints say not to SUM
+    snapshot measures across periods.
+    """
+
+    model_config = ConfigDict(extra="allow")
+    dataset_name: str
+    row_count: int
+    column_count: int
+    table_role: str
+    grain_summary: str
+    primary_key_candidates: List[str] = Field(default_factory=list)
+    composite_key_candidates: List[List[str]] = Field(default_factory=list)
+    domain_columns: List[str] = Field(default_factory=list)
+    temporal_columns: List[str] = Field(default_factory=list)
+    additivity_hints: List[str] = Field(default_factory=list)
+    columns: List[TableGrainColumn] = Field(default_factory=list)
+
+
+class RelationDiscoveryResponse(BaseModel):
+    """POST /api/v1/tools/discover-relations and MCP discover_table_relations.
+
+    status ok includes best_candidate and recommended_join (cardinality, fan-out).
+    status no_direct_key sets recommended_mode to keyword_alignment.
+    fanout_risk on a candidate is safe or high_inflation_risk.
+    """
+
+    model_config = ConfigDict(extra="allow")
+    left_table: str
+    right_table: str
+    left_rows: int
+    right_rows: int
+    status: str
+    candidates: List[Dict[str, Any]] = Field(default_factory=list)
+    best_candidate: Optional[Dict[str, Any]] = None
+    recommended_join: Optional[Dict[str, Any]] = None
+    recommended_mode: Optional[str] = None
+    advice: Optional[str] = None
+
+
+class JoinSafetyResponse(BaseModel):
+    """POST /api/v1/tools/join-safety and MCP check_join_safety.
+
+    safe is true only when joined rows equal fact rows. verdict is safe or
+    fanout_detected. metric_inflation_ratio compares SUM(metric_col) before and after the join.
+    """
+
+    model_config = ConfigDict(extra="allow")
+    safe: bool
+    verdict: str
+    fact_table: str
+    base_rows: int
+    joined_rows: int
+    fanout_ratio: float
+    metric_col: Optional[str] = None
+    base_metric_sum: Optional[float] = None
+    joined_metric_sum: Optional[float] = None
+    metric_inflation_ratio: Optional[float] = None
+    inflating_joins: List[str] = Field(default_factory=list)
+    joins: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class TableReconcileResponse(BaseModel):
+    """POST /api/v1/tools/reconcile-tables and MCP reconcile_tables.
+
+    Keys match with normalize_key exact, lower_trim, or domain. Duplicate right keys
+    (a domain collision) are collapsed, so materialize_matched_as stays at the left grain
+    and materialized.fanout_ratio is 1.
+    """
+
+    model_config = ConfigDict(extra="allow")
+    left_table: str
+    right_table: str
+    normalize_key: str
+    left_rows: int
+    right_rows: int
+    matched_distinct_keys: int
+    left_only_distinct_keys: int
+    right_only_distinct_keys: int
+    left_matched_rows: int
+    right_matched_rows: int
+    right_duplicate_keys: int
+    materialized: Optional[Dict[str, Any]] = None
+
+
+class CrossTableOlapResponse(BaseModel):
+    """POST /api/v1/tools/cross-table-olap and MCP cross_table_join_olap.
+
+    key_join aggregates at the left grain after deduplicating the right key, so
+    fanout_ratio stays 1. keyword_alignment compares topic demand and supply when
+    the tables share no key; rows include opportunity_gap_index.
+    """
+
+    model_config = ConfigDict(extra="allow")
+    mode: str
+    left_table: str
+    right_table: str
+    rows: List[Dict[str, Any]] = Field(default_factory=list)
+    columns: List[str] = Field(default_factory=list)
+    fanout_ratio: Optional[float] = None
+    top_opportunity: Optional[str] = None

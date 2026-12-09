@@ -4,7 +4,7 @@ from typing import List
 
 import duckdb
 
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_IDENT_RE = re.compile(r"^[^\W\d]\w*$", re.UNICODE)
 
 _FORBIDDEN_RE = re.compile(
     r"\b(DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|ATTACH|COPY|CREATE|GRANT"

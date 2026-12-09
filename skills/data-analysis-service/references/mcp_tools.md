@@ -1,4 +1,4 @@
-# MCP Tools Specification (64 Registered Tools)
+# MCP Tools Specification (72 Registered Tools)
 
 Two ingestion paths land data in one session; all analytics run on session tables.
 Catalog / metrics / DAG / lineage are scoped per `session_id` (isolated across sessions).
@@ -17,7 +17,7 @@ When REST and MCP share a process, MCP `ontology_execute_action` defaults to
 
 | Tool Name | Category | Key Parameters | Return Value |
 | :--- | :--- | :--- | :--- |
-| `import_excel_or_csv` | Ingestion (Path A) | `file_path`, `dataset_name`, `sheet_name` (omit = first worksheet; unknown name is an error), `limit` | `session_id`, `row_count`, `column_count`, `summary`. Legacy `.xls` is rejected |
+| `import_excel_or_csv` | Ingestion (Path A) | `file_path`, `dataset_name`, `sheet_name` (omit = first worksheet; `*` = every non-empty `.xlsx` sheet in one session; unknown name is an error), `session_id`, `limit` | Single sheet: `session_id`, `dataset_name`, `row_count`, `column_count`, `columns`, `summary`. Whole workbook: `session_id`, `imported_tables`, `row_count`. Legacy `.xls` is rejected. REST `POST /api/v1/import/file` keeps the single-sheet body |
 | `connect_and_load_db` | Ingestion (Path A) | `conn_str`, `query_or_table`, `dataset_name`, `select_cols`, `filter_sql` (SQL), `mongo_filter` (MongoDB), `limit` | `session_id`, `row_count`, `column_count`, `summary` |
 | `import_traces` | Ingestion (Path B) | `source` (OTLP/JSON/NDJSON/CSV/Parquet), `records` (inline spans; wins over `source`), `dataset_name`, `session_id`, `fmt` | `session_id`, `dataset_name`, `row_count`, `columns`, `summary`. REST uses the field name `format`, not `fmt` |
 | `ontology_list_schema` | Ontology | `session_id` (optional) | `status`, `ontology_schema` (`interface_types`, `object_types`, `link_types`, `function_types`) |
@@ -41,7 +41,7 @@ When REST and MCP share a process, MCP `ontology_execute_action` defaults to
 | `kmeans_clustering` | Mining | `session_id`, `dataset_name`, `feature_cols`, `n_clusters`, `auto_k_range` | `clustering` (optimal_k, silhouette) |
 | `rfm_segmentation` | Mining | `session_id`, `dataset_name`, `user_col`, `date_col`, `amount_col` | `rfm` (segments) |
 | `timeseries_forecast` | Mining | `session_id`, `dataset_name`, `time_col`, `value_col`, `horizon`, `model_type`, `order` (enum `fixed` default, or `auto` AIC), `gap_policy` (enum `zero` default, `interpolate`, or `error`) | `forecast` (`forecasts`, `selected_order`, `order_selection` with `budget_exhausted`, holdout vs naive and seasonal naive with `holdout_selected_order` re-selected on the training window only, calendar gaps with `gap_policy`; week step uses season 52; MAPE is null when holdout actuals are all zero), `chart_spec` (Vega-Lite line + 95% errorband). REST `POST /api/v1/tools/timeseries` returns the same payload in `statistics` and maps `gap_policy=error` ValueError to HTTP 400 |
-| `discover_insights` | Insight Copilot | `session_id`, `dataset_name`, `intent`, `target_metric`, `category_col`, `time_col`, `max_insights`, `outlier_method` (`z_score` default/`iqr`/`mad`) | `insight_report` (insights each with `evidence` + `evidence_v2`, insight_graph, narrative, next_actions, caveats, ranking_method, ranking_caveat). `next_actions[]` = `{tool, reason, request_template, caller_must_fill}` for `compare_metric` / `decompose_change` (`dimension`, `ratio_dimension`) / `analyze_sensitivity` (`mad`); caller fills `caller_must_fill` incl. `time.complete_until`, never auto-filled |
+| `discover_insights` | Insight Copilot | `session_id`, `dataset_name`, `intent`, `target_metric`, `category_col`, `time_col`, `max_insights`, `outlier_method` (`z_score` default/`iqr`/`mad`), `dimension_joins` (optional star join; 1:N fan-out is rejected) | `insight_report` (insights each with `evidence` + `evidence_v2`, insight_graph, narrative, next_actions, caveats, ranking_method, ranking_caveat; plus `source_tables`, `join_safety`, `dimension_columns` when `dimension_joins` is set). `next_actions[]` = `{tool, reason, request_template, caller_must_fill}` for `compare_metric` / `decompose_change` (`dimension`, `ratio_dimension`) / `analyze_sensitivity` (`mad`); caller fills `caller_must_fill` incl. `time.complete_until`, never auto-filled. REST `POST /api/v1/insights/discover` |
 | `analyze_conversion_funnel` | Trace Analytics | `session_id`, `dataset_name`, `steps`, `date_from`, `date_to` | MCP: `funnel` (`total_steps`, `initial_users`, `overall_conversion_rate`, `steps`) plus sibling `chart_spec` (Vega-Lite bar). REST returns the funnel fields at the top level plus `chart_spec` |
 | `analyze_user_flow` | Trace Analytics | `session_id`, `dataset_name`, `limit_paths` | MCP: `user_flow` (`nodes`, `links`, `total_transitions`) plus sibling `chart_spec` (ECharts sankey). REST returns those fields at the top level plus `chart_spec` |
 | `analyze_cohort_retention` | Trace Analytics | `session_id`, `dataset_name`, `days` | MCP: `retention` (`cohorts`, `days_analyzed`, `retention_matrix`) plus sibling `chart_spec` (Vega-Lite heatmap). REST returns those fields at the top level plus `chart_spec` |
@@ -51,11 +51,11 @@ When REST and MCP share a process, MCP `ontology_execute_action` defaults to
 | `register_semantic_metric` | Catalog | `session_id`, `name`, `table_name`, `formula`, `dimensions`, `numerator_metric`, `denominator_metric` | `metric` |
 | `list_semantic_metrics` | Catalog | `session_id` | `metrics` |
 | `register_semantic_model` | Catalog | `session_id`, `name`, `table_name`, `grain`, `columns`, `entities` | `model` |
-| `list_session_datasets` | Catalog | `session_id` | `datasets` (source credentials redacted) |
-| `execute_data_cleaning` | Transform | `session_id`, `source_table`, `target_table`, `dedup_keys`, `fillna_rules` | `cleaning_result` (rows, removed duplicates) |
-| `create_wide_table` | Transform | `session_id`, `target_name`, `fact_table`, `dimension_joins` | `wide_table` (`wide_table_name`, `row_count`, `columns`). REST: `POST /api/v1/transform/wide` |
+| `list_session_datasets` | Catalog | `session_id` | `datasets`: Arrow tables, materialized wide/clean/DAG relations, and zero-copy Parquet views. `name` aliases `dataset_name`; `source` aliases redacted `source_info`. REST `GET /api/v1/session/{session_id}/tables` |
+| `execute_data_cleaning` | Transform | `session_id`, `source_table`, `target_table`, `dedup_keys`, `fillna_rules` | `cleaning_result` (rows, removed duplicates). The target is synced into the session inventory. REST `POST /api/v1/transform/clean` |
+| `create_wide_table` | Transform | `session_id`, `target_name`, `fact_table`, `dimension_joins`, `allow_fanout` (default false), `metric_col` | `wide_table` (`wide_table_name`, `row_count`, `columns`, `join_safety`). Refuses 1:N fan-out unless `allow_fanout=true`. Call `discover_table_relations` and `check_join_safety` first. Synced into the session inventory. REST `POST /api/v1/transform/wide` |
 | `register_dag_model` | Transform | `session_id`, `name`, `sql`, `materialization` (default `table`), `depends_on` (omitted or empty infers SQL lineage) | `status`, `model` (registered DAGModel, including dependencies). Invalid input returns `status: "error"` and `message`. REST: `POST /api/v1/transform/dag/models?session_id=…` |
-| `run_dag_pipeline` | Transform | `session_id` | `pipeline_execution` (order, results). Same-stage models run sequentially |
+| `run_dag_pipeline` | Transform | `session_id` | `pipeline_execution` (order, results). Same-stage models run sequentially. Materialized models are synced into the session inventory. REST `POST /api/v1/transform/dag/run` |
 | `reverse_sync_destination` | Reverse ETL | `session_id`, `source_table`, `dest_conn_str`, `dest_table_name`, `chunk_size` | `sync_result` (synced rows, status) |
 | `export_audience_cohort` | Reverse ETL | `session_id`, `source_table`, `filter_sql`, `format_type` | `audience` (`total_audience_count`, `exported_count`, `truncated`, data) |
 | `send_operational_webhook_alert` | Reverse ETL | `webhook_url`, `title`, `message`, `platform` (`feishu`, `dingtalk`, `slack`, `wecom`/`wechat`/`weixin`/`qywx`/`wxwork`/`wechat_work`), `extra_metrics` | `alert_result`. `FAILED` still includes `simulated_payload` |
@@ -102,6 +102,23 @@ REST 路径及 MCP 工具名不变，保留 variable_cost_share 单情景字段�
 - robustness 根据配置压力v，检查全部成本案例以及每个商品。passes_all_cases 要求毛利和较B改善均非负（浮点容差1e-8）；total_only 表示仅组合通过；profit_erodes 表示组合仍盈利但改善被吃掉；loss_risk表示组合有亏损案例。商品×成本退化/亏损计数不可当作不同商品数。
 
 边界是目标商品映射成本口径，非企业净利润。短期固定成本、最低采购承诺、库存与运费应由业务核查。不同上限会有不同需求反应，工具不估计弹性；相同降量压力下数学更优不等于最严格上限应实施。总量稳健性全量计算，风险明细最多2500项且truncation标记。报告使用金色维持毛利线/绿色保本带、统一0–100%横轴和逐商品展开对照。
+
+## Multi-table workspace and cross-table tools
+
+Call relation discovery and join safety before building a wide table. `dimension_joins` items use `dim_table`, `on`, and optional `select_cols`. Safe-key insight joins use `right_table`, `left_key`, `right_key`, optional `normalize_key` (`exact`, `lower_trim`, `domain`), and `select_cols`.
+
+| Tool Name | REST | Key Parameters | Return Value |
+| :--- | :--- | :--- | :--- |
+| `list_source_tables` | `POST /api/v1/sources/tables` | `conn_str`: 连接串或本地路径 / connection string or filesystem path | MCP adds `status`. Both return `tables` and `count`. Excel yields sheet names |
+| `list_shared_catalog` | `GET /api/v1/catalog/shared` | none | `tables`. Parquet paths are redacted. `available` is false when the file is missing |
+| `mount_shared_catalog` | `POST /api/v1/catalog/shared/mount` | `session_id` optional; `dataset_names` optional, omit or `["*"]` mounts every available shared table / 要挂载的共享表名 | `session_id`, `mounted`, `tables`. Mounted views use `storage_kind=parquet_view` and `memory_bytes=0` |
+| `profile_table_grain` | `POST /api/v1/tools/table-grain` | `session_id`; `dataset_name` 表名 / table name; `max_combo_size` 组合键最大列数 1–3 / max columns in a composite key | MCP wraps the profile as `grain`. Fields: `table_role`, `grain_summary`, `primary_key_candidates`, `composite_key_candidates`, `domain_columns`, `additivity_hints` |
+| `discover_table_relations` | `POST /api/v1/tools/discover-relations` | `session_id`; `left_table`; `right_table`; `max_candidates` 最多返回的候选键对数 / max candidate pairs | MCP wraps `relations`. `status` `ok` includes `best_candidate` and `recommended_join`; `no_direct_key` recommends `keyword_alignment` |
+| `check_join_safety` | `POST /api/v1/tools/join-safety` | `session_id`; `fact_table`; `dimension_joins`; `metric_col` 可选度量列，检测 SUM 是否被放大 / optional metric whose SUM is checked for inflation | MCP wraps `join_safety`. `safe`, `verdict` (`safe` or `fanout_detected`), `fanout_ratio`, `metric_inflation_ratio` |
+| `reconcile_tables` | `POST /api/v1/tools/reconcile-tables` | `session_id`; `left_table`; `right_table`; `left_key`; `right_key`; `normalize_key` (`exact`/`lower_trim`/`domain`); optional `left_metric`, `right_metric`, `right_select_cols`, `amount_tolerance`, `sample_limit`, `materialize_matched_as` | MCP wraps `reconciliation`. Duplicate right keys are collapsed. Materialized `fanout_ratio` is 1 |
+| `cross_table_join_olap` | `POST /api/v1/tools/cross-table-olap` | `session_id`; `mode` `key_join` or `keyword_alignment`; `left_table`; `right_table`; key mode also takes `left_key`, `right_key`, `normalize_key`, `join_type` (`left`/`inner`), `dimensions`, `metrics` (column to `sum`/`avg`/`count`/`min`/`max`/`count_distinct`), `left_filter_sql`, `right_filter_sql`; keyword mode takes `left_text_col`, `right_text_col`, `left_weight_col`, `topics` (`topic` + `keywords`), `limit` | MCP wraps `olap`. `key_join` keeps `fanout_ratio` at 1. `keyword_alignment` rows include `opportunity_gap_index` |
+
+Response types for these payloads live in `app/schemas/responses.py` (`SourceTablesResponse`, `SessionTablesResponse`, `SharedCatalogResponse`, `SharedCatalogMountResponse`, `MultiSheetImportResponse`, `TableGrainResponse`, `RelationDiscoveryResponse`, `JoinSafetyResponse`, `TableReconcileResponse`, `CrossTableOlapResponse`). HTTP returns the operator object itself. MCP adds `status` and nests the operator under `grain`, `relations`, `join_safety`, `reconciliation`, or `olap`, except list/mount tools which stay flat.
 
 ## Hex-Style Context Studio, dbt Semantic YAML, Trail Playbooks & Context Health Tools
 

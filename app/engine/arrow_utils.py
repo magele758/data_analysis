@@ -1,3 +1,5 @@
+import datetime
+import decimal
 import math
 import pyarrow as pa
 from typing import List, Dict, Any, Optional
@@ -6,20 +8,53 @@ class ArrowUtils:
     """Zero-copy Arrow Table manipulation and conversion utilities."""
 
     @staticmethod
+    def json_safe_value(val: Any) -> Any:
+        """Convert Arrow / DuckDB / pandas values into strict JSON-serializable primitives."""
+        if val is None or isinstance(val, (bool, int, str)):
+            return val
+        if isinstance(val, float):
+            return val if math.isfinite(val) else None
+        if isinstance(val, decimal.Decimal):
+            if not val.is_finite():
+                return None
+            if val == val.to_integral_value():
+                return int(val)
+            return float(val)
+        if isinstance(val, (datetime.datetime, datetime.date, datetime.time)):
+            return val.isoformat()
+        if isinstance(val, (bytes, bytearray, memoryview)):
+            try:
+                return bytes(val).decode("utf-8")
+            except UnicodeDecodeError:
+                return bytes(val).hex()
+        if isinstance(val, dict):
+            return {str(k): ArrowUtils.json_safe_value(v) for k, v in val.items()}
+        if isinstance(val, (list, tuple)):
+            return [ArrowUtils.json_safe_value(v) for v in val]
+        item = getattr(val, "item", None)
+        if callable(item):
+            try:
+                return ArrowUtils.json_safe_value(item())
+            except Exception:
+                pass
+        return val
+
+    @staticmethod
+    def json_safe_records(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [
+            {key: ArrowUtils.json_safe_value(val) for key, val in row.items()}
+            for row in records
+        ]
+
+    @staticmethod
     def df_to_records(df) -> List[Dict[str, Any]]:
         """DataFrame -> JSON-safe list of dicts.
 
         pandas turns SQL NULLs in numeric columns (and all-NULL columns) into
-        float NaN, which json.dumps rejects ('Out of range float values are not
-        JSON compliant'). Collapse every NaN/Inf to None so any downstream JSON
-        response is safe regardless of how sparse the source table is.
+        float NaN, and DuckDB integer sums may yield Decimal, which json.dumps
+        rejects. Normalize every cell into JSON-compliant primitives.
         """
-        records = df.to_dict(orient="records")
-        for row in records:
-            for key, val in row.items():
-                if isinstance(val, float) and not math.isfinite(val):
-                    row[key] = None
-        return records
+        return ArrowUtils.json_safe_records(df.to_dict(orient="records"))
 
     @staticmethod
     def fetch_table(result) -> pa.Table:
@@ -42,7 +77,7 @@ class ArrowUtils:
         if isinstance(table, pa.RecordBatchReader):
             table = table.read_all()
         sliced = table.slice(0, limit)
-        return sliced.to_pylist()
+        return ArrowUtils.json_safe_records(sliced.to_pylist())
 
     @staticmethod
     def split_into_partitions(table: pa.Table, num_partitions: int) -> List[pa.Table]:

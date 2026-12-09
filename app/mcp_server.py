@@ -51,6 +51,15 @@ from app.retl.audience_exporter import AudienceExporter
 from app.retl.webhook_pusher import WebhookPusher
 from app.observability.assertions import DataQualityAssertions
 from app.observability.schema_drift import SchemaDrifter
+from app.connectors.local import slugify_sheet_name
+from app.catalog.shared_mounts import get_shared_catalog_registry
+from app.operators.table_grain import profile_table_grain
+from app.operators.cross_table import (
+    check_join_safety,
+    cross_table_join_olap,
+    discover_table_relations,
+    reconcile_tables,
+)
 
 mcp = FastMCP("data-analysis-service")
 
@@ -336,10 +345,30 @@ def timeseries_forecast(session_id: str, dataset_name: str, time_col: str, value
     )
     return json.dumps({"status": "success", "forecast": res, "chart_spec": chart_spec}, ensure_ascii=False)
 
-@mcp.tool(name="discover_insights", description="Automated insight discovery: orchestrates Analysis Actions (anomaly/correlation/dominance/trend) into ranked insights, an Insight Graph, and a data-story narrative. Rank is severity unless DATA_AGENT_LLM_BASE_URL is set, in which case the endpoint reorders ids from evidence fields and falls back to severity. Optional intent biases which actions run. outlier_method is z_score (default), iqr, or mad (robust to heavy tails; any method on a column with no finite values, or mad with MAD=0, is reported in caveats as not evaluable). Each insight keeps legacy `evidence` and adds `evidence_v2` (schema_version 2.0, causal_claim=false). The result adds `next_actions`: request templates for compare_metric, decompose_change (mode=dimension, plus mode=ratio_dimension when ratio semantics are plausible) and analyze_sensitivity (method=mad). Each template lists `caller_must_fill` paths (window dates and time.complete_until); the engine never fills the completeness watermark, the caller must replace those placeholders before calling the tool.")
-def discover_insights(session_id: str, dataset_name: str, intent: Optional[str] = None, target_metric: Optional[str] = None, category_col: Optional[str] = None, time_col: Optional[str] = None, max_insights: int = 8, outlier_method: str = "z_score") -> str:
-    res = _discover_insights(session_id, dataset_name, intent=intent, target_metric=target_metric, category_col=category_col, time_col=time_col, max_insights=max_insights, outlier_method=outlier_method)
-    return json.dumps({"status": "success", "insight_report": res}, ensure_ascii=False)
+@mcp.tool(name="discover_insights", description="Automated insight discovery: orchestrates Analysis Actions (anomaly/correlation/dominance/trend) into ranked insights, an Insight Graph, and a data-story narrative. Rank is severity unless DATA_AGENT_LLM_BASE_URL is set, in which case the endpoint reorders ids from evidence fields and falls back to severity. Optional intent biases which actions run. outlier_method is z_score (default), iqr, or mad (robust to heavy tails; any method on a column with no finite values, or mad with MAD=0, is reported in caveats as not evaluable). Each insight keeps legacy `evidence` and adds `evidence_v2` (schema_version 2.0, causal_claim=false). The result adds `next_actions`: request templates for compare_metric, decompose_change (mode=dimension, plus mode=ratio_dimension when ratio semantics are plausible) and analyze_sensitivity (method=mad). Each template lists `caller_must_fill` paths (window dates and time.complete_until); the engine never fills the completeness watermark, the caller must replace those placeholders before calling the tool. Optional dimension_joins builds a fan-out-free star table first; a 1:N fan-out is rejected. 可选 dimension_joins：先做抗膨胀跨表连接再发现洞察。")
+def discover_insights(session_id: str, dataset_name: str, intent: Optional[str] = None, target_metric: Optional[str] = None, category_col: Optional[str] = None, time_col: Optional[str] = None, max_insights: int = 8, outlier_method: str = "z_score", dimension_joins: Optional[List[Dict[str, Any]]] = None) -> str:
+    """Discover insights on one table or a fan-out-free star join.
+
+    Args:
+        session_id: 会话 ID。Session id returned by import or connect.
+        dataset_name: 事实表或待分析表。Fact table or dataset name.
+        intent: 可选意图，用来偏向要运行的分析动作。Optional intent bias.
+        target_metric: 可选目标度量列。Optional metric column.
+        category_col: 可选类别列。Optional category column.
+        time_col: 可选时间列。Optional time column.
+        max_insights: 最多返回的洞察条数。Maximum insights to return.
+        outlier_method: z_score (default), iqr, or mad. 异常检测方法。
+        dimension_joins: 可选跨表连接。Use dim_table/on/select_cols, or right_table/left_key/right_key/normalize_key/select_cols. Call discover_table_relations and check_join_safety first. 1:N fan-out is rejected.
+    """
+    try:
+        res = _discover_insights(
+            session_id, dataset_name, intent=intent, target_metric=target_metric,
+            category_col=category_col, time_col=time_col, max_insights=max_insights,
+            outlier_method=outlier_method, dimension_joins=dimension_joins,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        return json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False)
+    return json.dumps({"status": "success", "insight_report": res}, ensure_ascii=False, default=str)
 
 # ---------------- Trace Ingestion (Path B) ----------------
 
@@ -502,23 +531,27 @@ def register_semantic_model(
     get_semantic_store(session_id).register_model(model)
     return json.dumps({"status": "success", "model": model.model_dump()}, ensure_ascii=False)
 
-@mcp.tool(name="list_session_datasets", description="List datasets registered in the session, with row counts and redacted source info.")
+@mcp.tool(name="list_session_datasets", description="List every table in the session workspace: Arrow memory tables, materialized wide/clean/DAG tables, DuckDB views, and zero-copy Parquet views. Credentials and file paths in source are redacted. `columns` lists names; `column_schema` lists name/type pairs. 列出会话中的全部表。")
 def list_session_datasets(session_id: str) -> str:
+    """List the session workspace inventory.
+
+    Args:
+        session_id: 会话 ID。Session id.
+    """
     mgr = SessionManager()
     sess = mgr.get_session(session_id)
     if not sess:
         return json.dumps({"status": "error", "message": f"Session '{session_id}' not found"})
     rows = []
-    for name, meta in sess.datasets.items():
-        rows.append({
-            "name": name,
-            "row_count": meta.row_count,
-            "column_count": meta.column_count,
-            "columns": meta.column_names,
-            "memory_bytes": meta.memory_bytes,
-            "source": meta.source_info,
-        })
-    return json.dumps({"status": "success", "datasets": rows}, ensure_ascii=False)
+    for item in sess.list_tables_inventory():
+        row = dict(item)
+        # `columns` stays a list of names (existing contract); typed schema is `column_schema`.
+        row["column_schema"] = item.get("columns") or []
+        row["columns"] = [col["name"] for col in row["column_schema"]]
+        row["name"] = item.get("dataset_name")
+        row["source"] = item.get("source_info") or {}
+        rows.append(row)
+    return json.dumps({"status": "success", "datasets": rows}, ensure_ascii=False, default=str)
 
 @mcp.tool(name="execute_data_cleaning", description="Clean dirty data: deduplicate, fill missing values (mean/median/mode/constant), and clip outliers.")
 def execute_data_cleaning(
@@ -535,24 +568,41 @@ def execute_data_cleaning(
         return json.dumps({"status": "error", "message": f"Session '{session_id}' not found"})
     con = sess.get_duckdb_conn()
     res = DataCleaner.clean_table(con, source_table, target_table, dedup_keys, fillna_rules, outlier_clip_cols)
+    sess.sync_materialized_table(target_table, {"derived_from": source_table, "kind": "cleaned_table"})
     return json.dumps({"status": "success", "cleaning_result": res}, ensure_ascii=False)
 
-@mcp.tool(name="create_wide_table", description="Join a fact table to dimension tables into one wide table. Returns wide_table_name, row_count, and columns.")
+@mcp.tool(name="create_wide_table", description="Join a fact table to dimension tables into one wide table. Refuses a 1:N fan-out unless allow_fanout is true. Call discover_table_relations and check_join_safety first. 连接事实表与维度表；默认拒绝行膨胀。请先调用 discover_table_relations / check_join_safety。Returns wide_table_name, row_count, columns, and join_safety.")
 def create_wide_table(
     session_id: str,
     target_name: str,
     fact_table: str,
     dimension_joins: List[Dict[str, Any]],
+    allow_fanout: bool = False,
+    metric_col: Optional[str] = None,
 ) -> str:
+    """Build a wide table and register it in the session inventory.
+
+    Args:
+        session_id: 会话 ID。Session id.
+        target_name: 宽表名称。Name of the materialized wide table.
+        fact_table: 事实表。Fact table that sets the row grain.
+        dimension_joins: 维度连接，每项包含 dim_table、on，可选 select_cols。Dimension joins.
+        allow_fanout: 为 true 时即使行数膨胀也物化。Materialize even when the join inflates fact rows.
+        metric_col: 可选度量列，用于检测 SUM 被连接放大。Optional numeric fact column checked for SUM inflation.
+    """
     mgr = SessionManager()
     sess = mgr.get_session(session_id)
     if not sess:
         return json.dumps({"status": "error", "message": f"Session '{session_id}' not found"})
     try:
-        res = Materializer.create_wide_table(sess.get_duckdb_conn(), target_name, fact_table, dimension_joins)
+        res = Materializer.create_wide_table(
+            sess.get_duckdb_conn(), target_name, fact_table, dimension_joins,
+            allow_fanout=allow_fanout, metric_col=metric_col,
+        )
+        sess.sync_materialized_table(target_name, {"derived_from": fact_table, "kind": "wide_table"})
     except (ValueError, FileNotFoundError) as exc:
         return json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False)
-    return json.dumps({"status": "success", "wide_table": res}, ensure_ascii=False)
+    return json.dumps({"status": "success", "wide_table": res}, ensure_ascii=False, default=str)
 
 @mcp.tool(
     name="register_dag_model",
@@ -593,7 +643,10 @@ def run_dag_pipeline(session_id: str) -> str:
     con = sess.get_duckdb_conn()
     pipe = get_pipeline_engine(session_id)
     res = pipe.run_pipeline(con)
-    return json.dumps({"status": "success", "pipeline_execution": res}, ensure_ascii=False)
+    for model_name in res.get("execution_order") or []:
+        sess.sync_materialized_table(model_name, {"kind": "dag_model"})
+    sess.list_tables_inventory()
+    return json.dumps({"status": "success", "pipeline_execution": res}, ensure_ascii=False, default=str)
 
 @mcp.tool(name="reverse_sync_destination", description="Reverse ETL: sync analytical table/RFM scores back to target database or file.")
 def reverse_sync_destination(
@@ -865,7 +918,7 @@ def ontology_validate_commitment(
     return json.dumps({"status": "success", "commitment_report": report}, ensure_ascii=False)
 
 
-@mcp.tool(name="import_excel_or_csv", description="Ingest .xlsx or CSV into a session. Omitting sheet_name reads the first worksheet. A sheet name that is not in the workbook is an error. Legacy .xls is rejected.")
+@mcp.tool(name="import_excel_or_csv", description="Ingest .xlsx or CSV into a session. Omitting sheet_name reads the first worksheet. sheet_name='*' loads every non-empty .xlsx sheet into the same session. A sheet name that is not in the workbook is an error. Legacy .xls is rejected. 整本导入使用 sheet_name='*'。")
 def import_excel_or_csv(
     file_path: str,
     dataset_name: str,
@@ -873,11 +926,58 @@ def import_excel_or_csv(
     sheet_name: Optional[str] = None,
     limit: Optional[int] = None
 ) -> str:
+    """Import a CSV or Excel file.
+
+    Args:
+        file_path: 本地文件路径。Filesystem path of the .xlsx or CSV file.
+        dataset_name: 单表导入时的表名；整本导入时作为每张表名的前缀。Dataset name, or the prefix used for each sheet.
+        session_id: 可选会话 ID，省略则新建。Optional session id. A new session is created when omitted.
+        sheet_name: 工作表名。省略读取第一张；'*' 把所有非空 Sheet 导入同一 session。Sheet name. Omit for the first sheet. '*' imports every non-empty sheet.
+        limit: 每个 Sheet 或单表最多读取的行数。Maximum rows per sheet or table.
+    """
     try:
         mgr = SessionManager()
         sess = mgr.get_or_create_session(session_id)
         conn_str = f"file://{file_path}"
         connector = ConnectorFactory.get_connector(conn_str)
+        if (sheet_name or "").strip() == "*":
+            imported_tables = []
+            total_rows = 0
+            base_name = os.path.basename(file_path)
+            for sheet, sheet_table in connector.fetch_all_sheets_to_arrow(limit=limit):
+                if sheet_table.num_rows == 0:
+                    continue
+                table_name = slugify_sheet_name(dataset_name, sheet)
+                meta = sess.register_dataset(
+                    table_name, sheet_table, {"source_file": file_path, "sheet_name": sheet},
+                )
+                get_meta_registry(sess.session_id).register_table(TableAsset(
+                    dataset_name=table_name,
+                    display_name=table_name,
+                    description=f"Imported sheet {sheet} from {base_name}",
+                    row_count=meta.row_count,
+                    column_count=meta.column_count,
+                    columns=[ColumnMeta(name=column, data_type="UNKNOWN") for column in meta.column_names],
+                    tags=["file_import", "excel_csv", "multi_sheet"],
+                ))
+                imported_tables.append({
+                    "sheet_name": sheet,
+                    "dataset_name": table_name,
+                    "row_count": meta.row_count,
+                    "column_count": meta.column_count,
+                    "columns": meta.column_names,
+                })
+                total_rows += meta.row_count
+            return json.dumps({
+                "status": "success",
+                "session_id": sess.session_id,
+                "imported_tables": imported_tables,
+                "row_count": total_rows,
+                "summary": (
+                    f"Imported {len(imported_tables)} non-empty sheets ({total_rows:,} rows) "
+                    f"from {base_name} into session '{sess.session_id}'."
+                ),
+            }, ensure_ascii=False)
         arrow_table = connector.fetch_to_arrow(
             query_or_table=sheet_name or "",
             limit=limit
@@ -1130,6 +1230,239 @@ def replay_analysis_playbook(
 def audit_agent_context_health(session_id: str = "_global") -> str:
     res = ContextHealthAuditor.audit_session_health(session_id)
     return json.dumps({"status": "success", **res}, ensure_ascii=False)
+
+def _mcp_ok(payload: Dict[str, Any]) -> str:
+    return json.dumps({"status": "success", **payload}, ensure_ascii=False, default=str)
+
+
+def _mcp_err(exc: Exception) -> str:
+    return json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False)
+
+
+@mcp.tool(name="list_source_tables", description="List tables or worksheets in a connection string or local file. Excel returns sheet names; databases return user tables; a single file returns its file name. 列出数据源中的表或工作表。")
+def list_source_tables(conn_str: str) -> str:
+    """List source tables before importing them.
+
+    Args:
+        conn_str: 连接串或本地文件路径。Connection string or filesystem path.
+    """
+    try:
+        tables = ConnectorFactory.get_connector(conn_str).list_tables()
+    except (ValueError, FileNotFoundError) as exc:
+        return _mcp_err(exc)
+    return _mcp_ok({"tables": tables, "count": len(tables)})
+
+
+@mcp.tool(name="list_shared_catalog", description="List server-configured shared Parquet datasets. Filesystem paths are redacted. 列出共享目录，不返回文件绝对路径。")
+def list_shared_catalog() -> str:
+    """List shared catalog datasets available for a zero-copy mount."""
+    try:
+        tables = get_shared_catalog_registry().list_shared_tables(redact_paths=True)
+    except (ValueError, FileNotFoundError) as exc:
+        return _mcp_err(exc)
+    return _mcp_ok({"tables": tables})
+
+
+@mcp.tool(name="mount_shared_catalog", description="Mount shared Parquet datasets into a session as zero-copy DuckDB views. Omit dataset_names or pass ['*'] to mount every available table. 把共享 Parquet 以零拷贝视图挂进会话。")
+def mount_shared_catalog(
+    session_id: Optional[str] = None,
+    dataset_names: Optional[List[str]] = None,
+) -> str:
+    """Mount shared tables without copying them into Arrow memory.
+
+    Args:
+        session_id: 可选会话 ID，省略则新建。Optional session id. A new session is created when omitted.
+        dataset_names: 要挂载的共享表名。省略或 ['*'] 挂载全部可用表。Shared dataset names; omit or ['*'] to mount every available table.
+    """
+    try:
+        mounted = get_shared_catalog_registry().mount_shared_tables(session_id, dataset_names)
+    except (ValueError, FileNotFoundError) as exc:
+        return _mcp_err(exc)
+    return _mcp_ok(mounted)
+
+
+@mcp.tool(name="profile_table_grain", description="Profile a table's grain: candidate keys, table role, domain columns, and snapshot additivity hints. Do not SUM a periodic snapshot across periods. 表粒度与快照可加性画像。")
+def profile_table_grain_tool(
+    session_id: str,
+    dataset_name: str,
+    max_combo_size: int = 2,
+) -> str:
+    """Profile table grain from a full-table scan.
+
+    Args:
+        session_id: 会话 ID。Session id.
+        dataset_name: 表名。Table name in the session.
+        max_combo_size: 组合键最多包含的列数，取 1 到 3。Maximum columns in a composite key, from 1 to 3.
+    """
+    try:
+        grain = profile_table_grain(session_id, dataset_name, max_combo_size=max_combo_size)
+    except (ValueError, FileNotFoundError) as exc:
+        return _mcp_err(exc)
+    return _mcp_ok({"grain": grain})
+
+
+@mcp.tool(name="discover_table_relations", description="Discover candidate join keys between two tables, including cardinality, coverage, orphan rate, and fan-out risk. When no key overlaps, recommend keyword_alignment. 发现两表候选连接键、基数和膨胀风险。")
+def discover_table_relations_tool(
+    session_id: str,
+    left_table: str,
+    right_table: str,
+    max_candidates: int = 8,
+) -> str:
+    """Score empirical join-key candidates.
+
+    Args:
+        session_id: 会话 ID。Session id.
+        left_table: 左表，通常是事实表。Left table, usually the fact table.
+        right_table: 右表，通常是维度表。Right table, usually a dimension.
+        max_candidates: 最多返回的候选键对数。Maximum candidate key pairs to return.
+    """
+    try:
+        relations = discover_table_relations(
+            session_id, left_table, right_table, max_candidates=max_candidates,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        return _mcp_err(exc)
+    return _mcp_ok({"relations": relations})
+
+
+@mcp.tool(name="check_join_safety", description="Check whether dimension joins inflate fact rows or a metric SUM before building a wide table. 检查维度连接会不会放大事实表行数或度量合计。")
+def check_join_safety_tool(
+    session_id: str,
+    fact_table: str,
+    dimension_joins: List[Dict[str, Any]],
+    metric_col: Optional[str] = None,
+) -> str:
+    """Verify row and metric fan-out for a proposed star join.
+
+    Args:
+        session_id: 会话 ID。Session id.
+        fact_table: 事实表。Fact table that sets the expected grain.
+        dimension_joins: 维度连接，每项包含 dim_table 和 on，可选 select_cols。Dimension joins.
+        metric_col: 可选度量列，用于比较连接前后的 SUM。Optional numeric column checked for SUM inflation.
+    """
+    try:
+        safety = check_join_safety(session_id, fact_table, dimension_joins, metric_col=metric_col)
+    except (ValueError, FileNotFoundError) as exc:
+        return _mcp_err(exc)
+    return _mcp_ok({"join_safety": safety})
+
+
+@mcp.tool(name="reconcile_tables", description="Reconcile two tables on an exact, trimmed, or domain key. Duplicate right keys are collapsed so materialization cannot inflate the left grain. 按精确、去空白或域名键对账，右侧重复键会折叠，避免行膨胀。")
+def reconcile_tables_tool(
+    session_id: str,
+    left_table: str,
+    right_table: str,
+    left_key: str,
+    right_key: str,
+    normalize_key: str = "exact",
+    left_metric: Optional[str] = None,
+    right_metric: Optional[str] = None,
+    right_select_cols: Optional[List[str]] = None,
+    amount_tolerance: float = 0.01,
+    sample_limit: int = 20,
+    materialize_matched_as: Optional[str] = None,
+) -> str:
+    """Reconcile two tables and optionally materialize the matched left grain.
+
+    Args:
+        session_id: 会话 ID。Session id.
+        left_table: 左表，物化时保持这张表的行粒度。Left table. Materialization keeps this grain.
+        right_table: 右表。Right table. Duplicate keys on this side are collapsed.
+        left_key: 左表连接列。Left key column.
+        right_key: 右表连接列。Right key column.
+        normalize_key: exact、lower_trim 或 domain。Key normalization mode.
+        left_metric: 可选左表金额列。Optional left amount column.
+        right_metric: 可选右表金额列。Optional right amount column.
+        right_select_cols: 要从右表带到结果中的列。Right-side columns to carry onto the match.
+        amount_tolerance: 金额容差，小于等于该值视为相等。Absolute amount tolerance.
+        sample_limit: 匹配、只在左侧、只在右侧样本的最大行数。Maximum sample rows.
+        materialize_matched_as: 可选，把左表粒度的对账结果物化为新表。Optional table name for the left-grain result.
+    """
+    try:
+        reconciliation = reconcile_tables(
+            session_id,
+            left_table,
+            right_table,
+            left_key,
+            right_key,
+            normalize_key=normalize_key,
+            left_metric=left_metric,
+            right_metric=right_metric,
+            right_select_cols=right_select_cols,
+            amount_tolerance=amount_tolerance,
+            sample_limit=sample_limit,
+            materialize_matched_as=materialize_matched_as,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        return _mcp_err(exc)
+    return _mcp_ok({"reconciliation": reconciliation})
+
+
+@mcp.tool(name="cross_table_join_olap", description="Fan-out-proof cross-table OLAP. key_join deduplicates the right key before aggregating at the left grain. keyword_alignment compares topic demand and supply when the tables share no key. 抗膨胀跨表 OLAP：键连接或关键词供需对齐。")
+def cross_table_join_olap_tool(
+    session_id: str,
+    left_table: str,
+    right_table: str,
+    mode: str = "key_join",
+    left_key: Optional[str] = None,
+    right_key: Optional[str] = None,
+    normalize_key: str = "exact",
+    join_type: str = "left",
+    dimensions: Optional[List[str]] = None,
+    metrics: Optional[Dict[str, str]] = None,
+    left_filter_sql: Optional[str] = None,
+    right_filter_sql: Optional[str] = None,
+    left_text_col: Optional[str] = None,
+    right_text_col: Optional[str] = None,
+    left_weight_col: Optional[str] = None,
+    topics: Optional[List[Dict[str, Any]]] = None,
+    limit: int = 50,
+) -> str:
+    """Run key-join OLAP or keyword supply-demand alignment.
+
+    Args:
+        session_id: 会话 ID。Session id.
+        left_table: 左表。Left table. key_join aggregates at this grain.
+        right_table: 右表。Right table. Its key is deduplicated in key_join mode.
+        mode: key_join 或 keyword_alignment。key_join or keyword_alignment.
+        left_key: key_join 的左表键。Left key column for key_join.
+        right_key: key_join 的右表键。Right key column for key_join.
+        normalize_key: exact、lower_trim 或 domain。Key normalization mode.
+        join_type: left 或 inner。Left keeps unmatched left rows; inner drops them.
+        dimensions: 分组列，可用 left. 或 right. 前缀。Group-by columns, optionally prefixed with left. or right.
+        metrics: 左表度量到聚合函数的映射，如 sum、avg、count、min、max、count_distinct。Left-grain metric aggregations.
+        left_filter_sql: 可选左表过滤谓词。Optional left-table filter predicate.
+        right_filter_sql: 可选右表过滤谓词。Optional right-table filter predicate.
+        left_text_col: keyword_alignment 的左表文本列。Left text column. Omit to auto-detect.
+        right_text_col: keyword_alignment 的右表文本列。Right text column. Omit to auto-detect.
+        left_weight_col: 可选需求权重列。Optional left weight column for demand share.
+        topics: 主题列表，每项包含 topic 和 keywords。省略则从左表文本自动抽取。Topic definitions.
+        limit: 返回行数上限。Maximum result rows.
+    """
+    try:
+        olap = cross_table_join_olap(
+            session_id,
+            mode=mode,
+            left_table=left_table,
+            right_table=right_table,
+            left_key=left_key,
+            right_key=right_key,
+            normalize_key=normalize_key,
+            join_type=join_type,
+            dimensions=dimensions,
+            metrics=metrics,
+            left_filter_sql=left_filter_sql,
+            right_filter_sql=right_filter_sql,
+            left_text_col=left_text_col,
+            right_text_col=right_text_col,
+            left_weight_col=left_weight_col,
+            topics=topics,
+            limit=limit,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        return _mcp_err(exc)
+    return _mcp_ok({"olap": olap})
+
 
 def _redirect_stdout_log_handlers_to_stderr() -> None:
     """stdio 的 stdout 只能承载 JSON-RPC 帧：把指向 stdout 的日志 handler 改写到 stderr。"""

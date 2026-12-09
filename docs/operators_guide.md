@@ -78,7 +78,35 @@ FROM raw_rankings AS raw,
      json_each(raw.payload, '$.items') AS item
 ```
 
-* **作用**：基于 Kahn 拓扑排序算法，按模型依赖顺序依次物化 DAG 管道中的所有模型，支持影子表原子替换与回滚。`view` 与 `ephemeral` 建成视图；`incremental` 在提供 `unique_key` 且目标表已存在时按键合并，否则整表刷新。同一阶段的模型在同一条 DuckDB 连接上顺序执行，不是并发。`unique_key` 写入 `dag_models_meta`，重启后仍在。`depends_on` 留空时，用 SQL 血缘解析补上来源表；调用方显式传入的依赖不会被覆盖。宽表是 `POST /api/v1/transform/wide` 与 MCP `create_wide_table`，返回 `columns`。
+* **作用**：基于 Kahn 拓扑排序算法，按模型依赖顺序依次物化 DAG 管道中的所有模型，支持影子表原子替换与回滚。`view` 与 `ephemeral` 建成视图；`incremental` 在提供 `unique_key` 且目标表已存在时按键合并，否则整表刷新。同一阶段的模型在同一条 DuckDB 连接上顺序执行，不是并发。`unique_key` 写入 `dag_models_meta`，重启后仍在。`depends_on` 留空时，用 SQL 血缘解析补上来源表；调用方显式传入的依赖不会被覆盖。宽表是 `POST /api/v1/transform/wide` 与 MCP `create_wide_table`，返回 `columns`。成功的清洗表、DAG 模型和宽表会写入会话清单（`sync_materialized_table` / `list_tables_inventory`）。
+
+### 9a. 多表工作区与整本工作簿导入
+* **列出数据源**：`POST /api/v1/sources/tables`，入参 `SourceTablesRequest.conn_str`。Excel 返回工作表名，数据库返回用户表，单个 CSV/Parquet/JSON 返回文件名。MCP：`list_source_tables`。
+* **整本导入**：`POST /api/v1/import/file` 在 `sheet_name="*"` 且文件为 `.xlsx` 时，把每个非空 Sheet 注册进同一个 `session_id`。表名是 `slugify_sheet_name(dataset_name, sheet)`，并写入该会话的 MetaRegistry。返回 `status`、`session_id`、`imported_tables`、`row_count`（总行数）。省略 `sheet_name` 或指定单个 Sheet 时，仍返回原来的 `dataset_name`、`column_count`、`columns`、`memory_bytes`、`summary`。MCP：`import_excel_or_csv`。
+* **会话清单**：`GET /api/v1/session/{session_id}/tables` 返回 Arrow 内存表、物化宽表/清洗表/DAG 表或视图，以及零拷贝 Parquet 视图。会话不存在返回 404。MCP `list_session_datasets` 使用同一份清单；`name` 等同 `dataset_name`，`source` 等同已脱敏的 `source_info`。
+
+### 9b. 表粒度画像 (`profile_table_grain`)
+* **作用**：扫描全表，给出候选主键、组合键、表角色（事实、维度、周期快照、事件流、汇总）、域名列和时间列。周期快照的 `additivity_hints` 要求不要把快照度量跨周期直接 SUM。
+* **入口**：`POST /api/v1/tools/table-grain`（`TableGrainRequest`）。MCP 工具名 `profile_table_grain`。响应模型 `TableGrainResponse`。
+
+### 9c. 跨表关系、Fan-out 防护与宽表
+* **关系发现**：`POST /api/v1/tools/discover-relations`。按列名和取值重合给连接键打分，返回基数（1:1 / N:1 / 1:N / M:N）、覆盖率、孤儿率和 `fanout_risk`（`safe` 或 `high_inflation_risk`）。没有共享键时 `status=no_direct_key`，建议 `keyword_alignment`。MCP：`discover_table_relations`。
+* **连接安全**：`POST /api/v1/tools/join-safety`。比较连接前后的行数，以及可选 `metric_col` 的 SUM 是否被放大。`verdict` 为 `safe` 或 `fanout_detected`。MCP：`check_join_safety`。
+* **宽表**：`POST /api/v1/transform/wide` 透传 `allow_fanout` 与 `metric_col`。默认拒绝 1:N 行膨胀；`allow_fanout=true` 才强制物化。成功后以 `derived_from` / `kind=wide_table` 同步进会话清单。建宽表前先做关系发现和安全检查。
+
+### 9d. 双表对账 (`reconcile_tables`)
+* **作用**：按 `exact`、`lower_trim` 或 `domain` 归一化键对账。右侧重复键（例如同一注册域多行，域名碰撞）先按键折叠，因此 `materialize_matched_as` 保持左表粒度，`fanout_ratio` 为 1。可同时比较金额容差。
+* **入口**：`POST /api/v1/tools/reconcile-tables`。MCP：`reconcile_tables`。响应模型 `TableReconcileResponse`。
+
+### 9e. 抗膨胀跨表 OLAP (`cross_table_join_olap`)
+* **key_join**：右表按键去重后再聚合，指标留在左表粒度，`fanout_ratio` 保持 1。维度可用 `left.` / `right.` 前缀。
+* **keyword_alignment**：两表没有公共键时，按主题关键词比较需求与供给，行内给出 `opportunity_gap_index`。
+* **入口**：`POST /api/v1/tools/cross-table-olap`（`CrossTableOlapRequest`）。MCP：`cross_table_join_olap`。响应模型 `CrossTableOlapResponse`。
+* **跨表洞察**：`POST /api/v1/insights/discover` 透传 `dimension_joins`。MCP `discover_insights` 增加同名可选参数。连接要么使用宽表的 `dim_table`+`on`，要么使用会先去重的 `right_table`+`left_key`+`right_key`。1:N 膨胀直接拒绝。
+
+### 9f. 共享目录零拷贝挂载
+* **列出**：`GET /api/v1/catalog/shared` 读取服务端配置的 Parquet 目录，返回行数、列和 `available`，不返回文件绝对路径。MCP：`list_shared_catalog`。
+* **挂载**：`POST /api/v1/catalog/shared/mount`，入参 `session_id` 与 `dataset_names`（空或 `["*"]` 挂载全部可用表）。结果是 DuckDB 视图，`storage_kind=parquet_view`，`memory_bytes=0`。MCP：`mount_shared_catalog`。
 
 #### 启动 Streamable HTTP MCP
 
@@ -106,7 +134,7 @@ DATA_AGENT_MCP_TRANSPORT=streamable-http .venv/bin/python -m app.mcp_server
 * **入口**：MCP `variance_decomposition` 把算子字典原样放在 `variance_decomposition` 下，含 `evidence`。REST `POST /api/v1/tools/variance_decomposition` 把同一字典放进 `AnalysisResponse.statistics`。入参是 `session_id`、`dataset_name`、`metric`、`dimensions`、`filters`。
 
 ### 13. 多元回归与计量经济学诊断算子 (`spss_regression_analysis`)
-* 支持 OLS 多元线性回归、二元 Logistic 回归和岭回归。OLS 保留 F 检验、系数表、VIF 和残差诊断，VIF 基于含截距列的设计矩阵计算（居中 VIF，变量加常数偏移不改变结果）。任一 VIF > 10 时，`suggested_next` 给出使用相同变量拟合 Ridge 的建议，并同时标注 MCP 工具 `spss_regression_analysis` 与 REST 端点 `/api/v1/tools/spss_regression`。完全共线时 `vif` 为 `null`，同时 `multicollinearity_warning=true`、`vif_infinite=true`；回归报告是严格 JSON，非有限数一律为 `null`。自变量超过 40 列或扫描单元格超过 500 万时返回「请先聚合再回归」，行数由 `SELECT COUNT(*)` 先查，超限时不会把数据读入内存。`alpha` 若传入，对所有 `model_type` 都必须是有限且大于零的数：MCP 返回错误，REST 返回 422（`1e999`、`NaN`、`Infinity` 同样是 422）。
+* 支持 OLS 多元线性回归、二元 Logistic 回归和岭回归。OLS 保留 $R^2$、F 检验、系数表、VIF 多重共线性诊断和 Durbin-Watson 残差自相关检验，VIF 基于含截距列的设计矩阵计算（居中 VIF，变量加常数偏移不改变结果）。任一 VIF > 10 时，`suggested_next` 给出使用相同变量拟合 Ridge 的建议，并同时标注 MCP 工具 `spss_regression_analysis` 与 REST 端点 `/api/v1/tools/spss_regression`。完全共线时 `vif` 为 `null`，同时 `multicollinearity_warning=true`、`vif_infinite=true`；回归报告是严格 JSON，非有限数一律为 `null`。自变量超过 40 列或扫描单元格超过 500 万时返回「请先聚合再回归」，行数由 `SELECT COUNT(*)` 先查，超限时不会把数据读入内存。`alpha` 若传入，对所有 `model_type` 都必须是有限且大于零的数：MCP 返回错误，REST 返回 422（`1e999`、`NaN`、`Infinity` 同样是 422）。
 * `model_type="ridge"` 使用至少一列自变量和两行完整样本。传入有限且大于零的 `alpha` 时，`alpha_selection="fixed"`。`alpha` 按完整精度返回（`1e-7` 不会被舍入为 0）。常数目标直接返回精确解（截距等于目标、斜率为零、`r_squared=1`）；`1e308` 级常数列或大偏移特征不会产生 NaN，数值上无法表示时返回明确错误。留空时，RidgeCV 在 0.001 至 1000 之间的 25 个对数间隔值中选择，`alpha_selection="ridge_cv"`。`alpha_selection` 取值为 `'fixed' | 'ridge_cv' | 'not_applicable'`：因变量为常数且未指定 `alpha` 时，`alpha` 为 `null`、`alpha_selection` 为 `'not_applicable'`，不运行交叉验证。
 * Ridge 将自变量标准化，保留因变量原单位。用 `const` 截距和 `unstandardized_B` 可在原始特征上重建预测，`standardized_beta` 给出标准化自变量的系数，常数列两种系数均为零。报告中的 `r_squared` 是训练 R²。L2 收缩使系数存在偏置，系数不可作显著性推断。报告标记 `inference="not_provided"`，不返回系数 p 值或置信区间。
 * REST `POST /api/v1/tools/spss_regression` 的 `statistics` 与 MCP `spss_regression_analysis` 的 `model_report` 使用同一报告结构。分析页选择「岭回归 Ridge」后可填写 L2 正则化强度。

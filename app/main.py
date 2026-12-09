@@ -38,6 +38,9 @@ from app.schemas.requests import (
     QualitySuiteRequest, SchemaDriftRequest, OntologyQueryRequest, OntologyInterfaceQueryRequest,
     OntologyTraverseRequest, OntologyActionExecRequest, OntologyFunctionEvalRequest,
     OntologyValidateCommitmentRequest, TraceImportRequest,
+    SourceTablesRequest, SharedCatalogMountRequest, TableGrainRequest,
+    DiscoverRelationsRequest, JoinSafetyRequest, TableReconcileRequest,
+    CrossTableOlapRequest,
 )
 from app.schemas.responses import AnalysisResponse, InsightDiscoverResponse, QualitySuiteResponse
 from app.cluster.session_manager import SessionManager
@@ -78,6 +81,15 @@ from app.retl.audience_exporter import AudienceExporter
 from app.retl.webhook_pusher import WebhookPusher
 from app.observability.assertions import DataQualityAssertions
 from app.observability.schema_drift import SchemaDrifter
+from app.connectors.local import slugify_sheet_name
+from app.catalog.shared_mounts import get_shared_catalog_registry
+from app.operators.table_grain import profile_table_grain
+from app.operators.cross_table import (
+    check_join_safety,
+    cross_table_join_olap,
+    discover_table_relations,
+    reconcile_tables,
+)
 
 configure_logging()
 logger = logging.getLogger("app.main")
@@ -552,8 +564,9 @@ def api_discover_insights(req: InsightDiscoverRequest):
             target_metric=req.target_metric, category_col=req.category_col,
             time_col=req.time_col, max_insights=req.max_insights,
             outlier_method=req.outlier_method,
+            dimension_joins=req.dimension_joins,
         )
-    except ValueError as exc:
+    except (ValueError, FileNotFoundError) as exc:
         raise _client_error(exc) from exc
 
 # ----------------- Built-in runnable examples (industry demos) -----------------
@@ -681,9 +694,14 @@ def api_create_wide_table(req: WideTableRequest):
     if not sess:
         raise HTTPException(status_code=404, detail="Session not found")
     try:
-        return Materializer.create_wide_table(
+        result = Materializer.create_wide_table(
             sess.get_duckdb_conn(), req.target_name, req.fact_table, req.dimension_joins,
+            allow_fanout=req.allow_fanout, metric_col=req.metric_col,
         )
+        sess.sync_materialized_table(
+            req.target_name, {"derived_from": req.fact_table, "kind": "wide_table"},
+        )
+        return result
     except (ValueError, FileNotFoundError) as exc:
         raise _client_error(exc) from exc
 
@@ -695,6 +713,9 @@ def api_clean_table(req: CleanTableRequest):
         raise HTTPException(status_code=404, detail="Session not found")
     con = sess.get_duckdb_conn()
     res = DataCleaner.clean_table(con, req.source_table, req.target_table, req.dedup_keys, req.fillna_rules, req.outlier_clip_cols)
+    sess.sync_materialized_table(
+        req.target_table, {"derived_from": req.source_table, "kind": "cleaned_table"},
+    )
     return res
 
 @app.post("/api/v1/transform/dag/models")
@@ -715,7 +736,11 @@ def api_run_dag_pipeline(session_id: str):
         raise HTTPException(status_code=404, detail="Session not found")
     con = sess.get_duckdb_conn()
     pipe = get_pipeline_engine(session_id)
-    return pipe.run_pipeline(con)
+    result = pipe.run_pipeline(con)
+    for model_name in result.get("execution_order") or []:
+        sess.sync_materialized_table(model_name, {"kind": "dag_model"})
+    sess.list_tables_inventory()
+    return result
 
 # ----------------- Modern Data Stack: Reverse ETL & Activation -----------------
 
@@ -1013,6 +1038,40 @@ async def api_import_file(
 
         conn_str = f"file://{target_path}"
         connector = ConnectorFactory.get_connector(conn_str)
+        if (sheet_name or "").strip() == "*":
+            imported_tables = []
+            total_rows = 0
+            base_name = os.path.basename(target_path)
+            for sheet, arrow_table in connector.fetch_all_sheets_to_arrow(limit=limit):
+                if arrow_table.num_rows == 0:
+                    continue
+                table_name = slugify_sheet_name(dataset_name, sheet)
+                meta = sess.register_dataset(
+                    table_name, arrow_table, {"source_file": target_path, "sheet_name": sheet},
+                )
+                get_meta_registry(sess.session_id).register_table(TableAsset(
+                    dataset_name=table_name,
+                    display_name=table_name,
+                    description=f"Imported sheet {sheet} from {base_name}",
+                    row_count=meta.row_count,
+                    column_count=meta.column_count,
+                    columns=[ColumnMeta(name=column, data_type="UNKNOWN") for column in meta.column_names],
+                    tags=["file_import", "raw", "multi_sheet"],
+                ))
+                imported_tables.append({
+                    "sheet_name": sheet,
+                    "dataset_name": table_name,
+                    "row_count": meta.row_count,
+                    "column_count": meta.column_count,
+                    "columns": meta.column_names,
+                })
+                total_rows += meta.row_count
+            return {
+                "status": "success",
+                "session_id": sess.session_id,
+                "imported_tables": imported_tables,
+                "row_count": total_rows,
+            }
         arrow_table = connector.fetch_to_arrow(
             query_or_table=sheet_name or "",
             limit=limit
@@ -1087,6 +1146,126 @@ def api_import_traces(req: TraceImportRequest):
         "columns": meta.column_names,
         "summary": f"Imported {meta.row_count:,} trace spans/events into session '{sess.session_id}' (table '{req.dataset_name}'). Ready for the full MDS pipeline."
     }
+
+
+# ----------------- Table workspace, shared catalog, and cross-table tools -----------------
+
+@app.post("/api/v1/sources/tables")
+def api_list_source_tables(req: SourceTablesRequest):
+    """List tables or worksheets available on a connection string or local file."""
+    try:
+        tables = ConnectorFactory.get_connector(req.conn_str).list_tables()
+    except (ValueError, FileNotFoundError) as exc:
+        raise _client_error(exc) from exc
+    return {"tables": tables, "count": len(tables)}
+
+
+@app.get("/api/v1/session/{session_id}/tables")
+def api_list_session_tables(session_id: str):
+    """Inventory Arrow tables, materialized DuckDB relations, and zero-copy Parquet views."""
+    try:
+        sess = SessionManager().get_session(session_id)
+    except ValueError as exc:
+        raise _client_error(exc) from exc
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {"session_id": session_id, "tables": sess.list_tables_inventory()}
+
+
+@app.get("/api/v1/catalog/shared")
+def api_list_shared_catalog():
+    """List server-configured shared Parquet datasets. Filesystem paths are redacted."""
+    return {"tables": get_shared_catalog_registry().list_shared_tables(redact_paths=True)}
+
+
+@app.post("/api/v1/catalog/shared/mount")
+def api_mount_shared_catalog(req: SharedCatalogMountRequest):
+    """Mount shared Parquet datasets into a session as zero-copy views."""
+    try:
+        return get_shared_catalog_registry().mount_shared_tables(req.session_id, req.dataset_names)
+    except (ValueError, FileNotFoundError) as exc:
+        raise _client_error(exc) from exc
+
+
+@app.post("/api/v1/tools/table-grain")
+def api_table_grain(req: TableGrainRequest):
+    """Profile candidate keys, grain, domain columns, and snapshot additivity."""
+    try:
+        return profile_table_grain(req.session_id, req.dataset_name, max_combo_size=req.max_combo_size)
+    except (ValueError, FileNotFoundError) as exc:
+        raise _client_error(exc) from exc
+
+
+@app.post("/api/v1/tools/discover-relations")
+def api_discover_relations(req: DiscoverRelationsRequest):
+    """Score candidate join keys, cardinality, coverage, and fan-out risk."""
+    try:
+        return discover_table_relations(
+            req.session_id, req.left_table, req.right_table, max_candidates=req.max_candidates,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise _client_error(exc) from exc
+
+
+@app.post("/api/v1/tools/join-safety")
+def api_join_safety(req: JoinSafetyRequest):
+    """Check whether dimension joins inflate fact rows or a metric sum."""
+    try:
+        return check_join_safety(
+            req.session_id, req.fact_table, req.dimension_joins, metric_col=req.metric_col,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise _client_error(exc) from exc
+
+
+@app.post("/api/v1/tools/reconcile-tables")
+def api_reconcile_tables(req: TableReconcileRequest):
+    """Reconcile two tables by exact, trimmed, or domain key without row fan-out."""
+    try:
+        return reconcile_tables(
+            req.session_id,
+            req.left_table,
+            req.right_table,
+            req.left_key,
+            req.right_key,
+            normalize_key=req.normalize_key,
+            left_metric=req.left_metric,
+            right_metric=req.right_metric,
+            right_select_cols=req.right_select_cols,
+            amount_tolerance=req.amount_tolerance,
+            sample_limit=req.sample_limit,
+            materialize_matched_as=req.materialize_matched_as,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise _client_error(exc) from exc
+
+
+@app.post("/api/v1/tools/cross-table-olap")
+def api_cross_table_olap(req: CrossTableOlapRequest):
+    """Fan-out-proof key-join OLAP, or keyword alignment when the tables share no key."""
+    try:
+        return cross_table_join_olap(
+            req.session_id,
+            mode=req.mode,
+            left_table=req.left_table,
+            right_table=req.right_table,
+            left_key=req.left_key,
+            right_key=req.right_key,
+            normalize_key=req.normalize_key,
+            join_type=req.join_type,
+            dimensions=req.dimensions,
+            metrics=req.metrics,
+            left_filter_sql=req.left_filter_sql,
+            right_filter_sql=req.right_filter_sql,
+            left_text_col=req.left_text_col,
+            right_text_col=req.right_text_col,
+            left_weight_col=req.left_weight_col,
+            topics=req.topics,
+            limit=req.limit,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise _client_error(exc) from exc
+
 
 # Reusable business report APIs share the same engine as MCP.
 from app.schemas.requests import BusinessReportRequest, ReportDiscoverRequest
