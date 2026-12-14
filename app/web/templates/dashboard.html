@@ -4,17 +4,17 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>数据分析</title>
-  <link rel="stylesheet" href="/static/dashboard.css">
-  <link rel="stylesheet" href="/static/divine-motion.css">
-  <link rel="preload" href="/static/cover/sanctum.png" as="image">
-  <link rel="stylesheet" href="/static/sanctum-cover.css">
-  <link rel="stylesheet" href="/static/dashboard-refinements.css?v=20261016-general3">
-  <link rel="stylesheet" href="/static/ontology-playground.css">
+  <link rel="stylesheet" href="static/dashboard.css">
+  <link rel="stylesheet" href="static/divine-motion.css">
+  <link rel="preload" href="static/cover/sanctum.png" as="image">
+  <link rel="stylesheet" href="static/sanctum-cover.css">
+  <link rel="stylesheet" href="static/dashboard-refinements.css?v=20261016-general3">
+  <link rel="stylesheet" href="static/ontology-playground.css">
 </head>
 <body>
   <section id="cover" aria-labelledby="cover-title">
 <header><a class="brand" href="#">Data Agent</a><nav aria-label="主导航"><a href="#atlas">探索能力</a><a href="#evidence">分析与求证</a><a data-workspace-link href="#import-file">进入工作台 ↗</a></nav><button class="motion" aria-pressed="false">暂停动态</button></header>
-<main><section class="sanctum" aria-label="数据与秩序"><img class="divine-image" src="/static/cover/sanctum.png" alt="原创视觉：黑曜石神殿中，雅典娜雕塑与金色天文仪交映"><div class="scrim"></div><svg class="celestial" viewBox="0 0 1440 1000" fill="none" aria-hidden="true"><g stroke="currentColor"><ellipse class="trace" pathLength="1" cx="1080" cy="430" rx="295" ry="295"/><ellipse class="trace slow" pathLength="1" cx="1080" cy="430" rx="380" ry="105" transform="rotate(-32 1080 430)"/><path class="trace late" pathLength="1" d="M855 610L1080 135L1305 610ZM855 610H1305"/></g><g fill="currentColor"><circle cx="1080" cy="135" r="3"/><circle cx="855" cy="610" r="3"/><circle cx="1305" cy="610" r="3"/></g></svg>
+<main><section class="sanctum" aria-label="数据与秩序"><img class="divine-image" src="static/cover/sanctum.png" alt="原创视觉：黑曜石神殿中，雅典娜雕塑与金色天文仪交映"><div class="scrim"></div><svg class="celestial" viewBox="0 0 1440 1000" fill="none" aria-hidden="true"><g stroke="currentColor"><ellipse class="trace" pathLength="1" cx="1080" cy="430" rx="295" ry="295"/><ellipse class="trace slow" pathLength="1" cx="1080" cy="430" rx="380" ry="105" transform="rotate(-32 1080 430)"/><path class="trace late" pathLength="1" d="M855 610L1080 135L1305 610ZM855 610H1305"/></g><g fill="currentColor"><circle cx="1080" cy="135" r="3"/><circle cx="855" cy="610" r="3"/><circle cx="1305" cy="610" r="3"/></g></svg>
 <div class="hero-copy"><h1 id="cover-title">万象之中，<br>自有秩序。</h1><p class="english">Intelligence begins with understanding.</p><p class="intro">连接数据，构建关系，循证而行。<br>让每一次洞察，都能回到它的依据。</p><button type="button" id="enter" class="primary">开启数据探索 <span>↗</span></button></div><div class="mathematics"><svg role="img" aria-label="动态数学线条：几何与黄金比例" class="living-mathematics" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 240" fill="none" stroke="#d0b279" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round">
 
 
@@ -42,9 +42,9 @@
 </svg>
 <p>以哲学提问，以数学求证。</p></div><p class="image-caption">智慧 · 雅典娜</p>
 <div class="hero-path" aria-label="能力入口"><a href="#atlas" data-mode="connect"><span class="symbol">∴</span><div><strong>连接万象</strong><small>文件、数据库与遥测</small></div><span class="arrow">↗</span></a><a href="#atlas" data-mode="model"><span class="symbol">φ</span><div><strong>建立秩序</strong><small>业务对象、关系与血缘</small></div><span class="arrow">↗</span></a><a href="#atlas" data-mode="reason"><span class="symbol">Σ</span><div><strong>求证真知</strong><small>归因、检验与行动</small></div><span class="arrow">↗</span></a></div></section>
-<section class="atlas" id="atlas"><div class="chapter"><h2>让关系显现。<br>让复杂可解。</h2><p>一张表是一组记录。<br>连接客户、订单和商品之后，<br>它才成为可以理解的业务世界。</p></div><div class="atlas-layout"><figure class="apollo-art"><svg viewBox="0 0 360 460" fill="none" aria-hidden="true"><circle cx="180" cy="210" r="150"/><path d="M30 210H330M180 60V360M73 317L180 60L287 317Z"/></svg><img src="/static/cover/apollo.jpg" alt="阿波罗雕塑，象征可理解的秩序"><figcaption>阿波罗 / 秩序</figcaption></figure><div class="instrument" data-ui><div class="instrument-tabs" role="tablist" aria-label="能力预览"><button id="tab-connect" role="tab" aria-controls="instrument-panel" data-mode="connect">数据接入</button><button id="tab-model" role="tab" aria-controls="instrument-panel" data-mode="model">业务关系</button><button id="tab-reason" role="tab" aria-controls="instrument-panel" data-mode="reason">分析求证</button></div><div id="instrument-panel" role="tabpanel" aria-labelledby="tab-model" tabindex="0"></div><div class="instrument-bottom"><span>功能示意 · 非实时会话</span><a id="instrument-link" data-workspace-link href="#objects">打开对象与关系 ↗</a></div></div></div></section>
-<section class="evidence" id="evidence"><div class="evidence-heading"><h2>洞察，需要依据。</h2><p>用归因解释变化，用检验约束判断。<br>数学在这里，是方法，也是边界。</p></div><div class="evidence-body"><div class="equation"><span>ΔP</span><span class="equals">=</span><span>Σ ΔP<sub>i</sub></span><p>总体的变化，回到每一份贡献。</p><img src="/static/math-sketches.svg" alt="项目原有数学几何图"></div><div class="report" data-ui><div class="report-top"><span>利润变化 / ERP 示例</span><span>2024 → 2025</span></div><p class="finding">利润下降 <strong>11.02%</strong></p><p>West 是区域维度中的主要负向贡献项。</p><div class="bars"><div><span>West</span><i style="--size:100%"></i><b>−77,356.74</b></div><div><span>East</span><i style="--size:82%"></i><b>−63,192.10</b></div><div class="positive"><span>North</span><i style="--size:81%"></i><b>+62,759.92</b></div><div><span>South</span><i style="--size:28%"></i><b>−21,828.26</b></div></div><details><summary>查看方法与样本来源</summary><p>来自仓库已有合成 ERP 样本报告，不是实时分析。另一个问题——区域利润差异检验——得到 p = 0.238281，未达到 0.05 显著性水平。归因贡献不等于因果证明。</p><a href="/static/cover/erp-report.md">阅读完整示例报告 ↗</a></details></div></div></section>
-<section class="action"><figure><img src="/static/cover/hermes.jpg" alt="赫尔墨斯雕塑，象征连接与行动"></figure><div><h2>让真知，<br>抵达现实。</h2><p>从数据质量到业务告警，从客户分群到受众导出。<br>让分析沿着清晰的路径，回到业务发生的地方。</p><a class="primary" data-workspace-link href="#audience">探索业务行动 <span>↗</span></a></div><a class="return" href="#">回到起点 ↑</a></section></main><footer><span>Data Agent</span><p>智慧 · 秩序 · 连接</p><span>以哲学提问，以数学求证。 <a href="/static/cover/credits.txt">影像来源 ↗</a></span></footer></section>
+<section class="atlas" id="atlas"><div class="chapter"><h2>让关系显现。<br>让复杂可解。</h2><p>一张表是一组记录。<br>连接客户、订单和商品之后，<br>它才成为可以理解的业务世界。</p></div><div class="atlas-layout"><figure class="apollo-art"><svg viewBox="0 0 360 460" fill="none" aria-hidden="true"><circle cx="180" cy="210" r="150"/><path d="M30 210H330M180 60V360M73 317L180 60L287 317Z"/></svg><img src="static/cover/apollo.jpg" alt="阿波罗雕塑，象征可理解的秩序"><figcaption>阿波罗 / 秩序</figcaption></figure><div class="instrument" data-ui><div class="instrument-tabs" role="tablist" aria-label="能力预览"><button id="tab-connect" role="tab" aria-controls="instrument-panel" data-mode="connect">数据接入</button><button id="tab-model" role="tab" aria-controls="instrument-panel" data-mode="model">业务关系</button><button id="tab-reason" role="tab" aria-controls="instrument-panel" data-mode="reason">分析求证</button></div><div id="instrument-panel" role="tabpanel" aria-labelledby="tab-model" tabindex="0"></div><div class="instrument-bottom"><span>功能示意 · 非实时会话</span><a id="instrument-link" data-workspace-link href="#objects">打开对象与关系 ↗</a></div></div></div></section>
+<section class="evidence" id="evidence"><div class="evidence-heading"><h2>洞察，需要依据。</h2><p>用归因解释变化，用检验约束判断。<br>数学在这里，是方法，也是边界。</p></div><div class="evidence-body"><div class="equation"><span>ΔP</span><span class="equals">=</span><span>Σ ΔP<sub>i</sub></span><p>总体的变化，回到每一份贡献。</p><img src="static/math-sketches.svg" alt="项目原有数学几何图"></div><div class="report" data-ui><div class="report-top"><span>利润变化 / ERP 示例</span><span>2024 → 2025</span></div><p class="finding">利润下降 <strong>11.02%</strong></p><p>West 是区域维度中的主要负向贡献项。</p><div class="bars"><div><span>West</span><i style="--size:100%"></i><b>−77,356.74</b></div><div><span>East</span><i style="--size:82%"></i><b>−63,192.10</b></div><div class="positive"><span>North</span><i style="--size:81%"></i><b>+62,759.92</b></div><div><span>South</span><i style="--size:28%"></i><b>−21,828.26</b></div></div><details><summary>查看方法与样本来源</summary><p>来自仓库已有合成 ERP 样本报告，不是实时分析。另一个问题——区域利润差异检验——得到 p = 0.238281，未达到 0.05 显著性水平。归因贡献不等于因果证明。</p><a href="static/cover/erp-report.md">阅读完整示例报告 ↗</a></details></div></div></section>
+<section class="action"><figure><img src="static/cover/hermes.jpg" alt="赫尔墨斯雕塑，象征连接与行动"></figure><div><h2>让真知，<br>抵达现实。</h2><p>从数据质量到业务告警，从客户分群到受众导出。<br>让分析沿着清晰的路径，回到业务发生的地方。</p><a class="primary" data-workspace-link href="#audience">探索业务行动 <span>↗</span></a></div><a class="return" href="#">回到起点 ↑</a></section></main><footer><span>Data Agent</span><p>智慧 · 秩序 · 连接</p><span>以哲学提问，以数学求证。 <a href="static/cover/credits.txt">影像来源 ↗</a></span></footer></section>
   <div id="entry-ritual" class="entry-ritual" role="dialog" aria-modal="true" aria-labelledby="ritual-title" hidden>
     <div class="ritual-art" aria-hidden="true">
       <div class="ritual-hand ritual-human"></div>
@@ -129,26 +129,26 @@
         <button type="button" data-principle="order" data-target-view="objects"><span><strong>秩序</strong><small>构建模型 · 定义关系</small></span><span class="principle-glyph" aria-hidden="true">φ</span></button>
         <button type="button" data-principle="connection" data-target-view="connect-db"><span><strong>连接</strong><small>接入数据 · 驱动行动</small></span><span class="principle-glyph" aria-hidden="true">λ</span></button>
       </nav>
-      <div class="geometry-frieze" aria-label="数学与分析"><div class="geometry-study"><img src="/static/math-sketches.svg" alt="几何与函数手稿"><span>从关系到模型<br>从变化到解释</span></div><span class="geometry-formula">Δ → ∑ → φ</span><span class="geometry-caption">让每一步推演，都有证据可循。</span></div>
+      <div class="geometry-frieze" aria-label="数学与分析"><div class="geometry-study"><img src="static/math-sketches.svg" alt="几何与函数手稿"><span>从关系到模型<br>从变化到解释</span></div><span class="geometry-formula">Δ → ∑ → φ</span><span class="geometry-caption">让每一步推演，都有证据可循。</span></div>
       <div id="notify" class="notify" role="status" aria-live="polite" hidden></div>
       <main class="content" id="workspace-content" tabindex="-1">
-        <section id="page-intro" class="page-intro"><div><h1 id="page-title"></h1><p id="page-description"></p></div><img id="page-sculpture" src="/static/cover/apollo.jpg" alt="古典雕塑" aria-hidden="true"></section>
+        <section id="page-intro" class="page-intro"><div><h1 id="page-title"></h1><p id="page-description"></p></div><img id="page-sculpture" src="static/cover/apollo.jpg" alt="古典雕塑" aria-hidden="true"></section>
         <div id="mount"></div>
       </main>
     </div>
   </div>
-  <script src="/static/sections/ingest.js?v=general3"></script>
-  <script src="/static/sections/transform.js"></script>
-  <script src="/static/sections/model.js"></script>
-  <script src="/static/sections/analyze.js"></script>
-  <script src="/static/sections/report.js?v=general3"></script>
-  <script src="/static/sections/govern.js"></script>
-  <script src="/static/erp-profit-queries.js?v=20261016-general3"></script>
-  <script src="/static/erp-profit-report.js?v=20261016-general3"></script>
-  <script src="/static/erp-report.js?v=20261016-general3"></script>
-  <script src="/static/dashboard.js?v=20261016-general3"></script>
-  <script src="/static/sanctum-cover.js"></script>
-  <script src="/static/relationship-view.js"></script>
-  <script src="/static/ontology-playground.js"></script>
+  <script src="static/sections/ingest.js?v=general3"></script>
+  <script src="static/sections/transform.js"></script>
+  <script src="static/sections/model.js"></script>
+  <script src="static/sections/analyze.js"></script>
+  <script src="static/sections/report.js?v=general3"></script>
+  <script src="static/sections/govern.js"></script>
+  <script src="static/erp-profit-queries.js?v=20261016-general3"></script>
+  <script src="static/erp-profit-report.js?v=20261016-general3"></script>
+  <script src="static/erp-report.js?v=20261016-general3"></script>
+  <script src="static/dashboard.js?v=20261016-general3"></script>
+  <script src="static/sanctum-cover.js"></script>
+  <script src="static/relationship-view.js"></script>
+  <script src="static/ontology-playground.js"></script>
 </body>
 </html>

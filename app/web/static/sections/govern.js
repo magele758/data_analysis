@@ -122,13 +122,7 @@
   window.DashboardSections.govern = { mount: mount };
 
   function ensureStyle() {
-    if (!document.getElementById("sec-govern-font")) {
-      var link = document.createElement("link");
-      link.id = "sec-govern-font";
-      link.rel = "stylesheet";
-      link.href = "https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600&family=Noto+Serif+SC:wght@500&family=Outfit:wght@400;500;600&display=swap";
-      document.head.appendChild(link);
-    }
+    // Fonts are self-hosted via static/dashboard.css (no external Google Fonts requests).
     if (document.getElementById("sec-govern-style")) return;
     var style = document.createElement("style");
     style.id = "sec-govern-style";

@@ -361,12 +361,7 @@
   var FONT_TITLE = '"Cormorant Garamond","Noto Serif SC","Songti SC",serif';
 
   function ensureFonts() {
-    if (document.getElementById('sec-analyze-fonts')) return;
-    var link = document.createElement('link');
-    link.id = 'sec-analyze-fonts';
-    link.rel = 'stylesheet';
-    link.href = 'https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=Noto+Sans+SC:wght@400;500&family=Noto+Serif+SC:wght@500;600&family=Outfit:wght@400;500;600&display=swap';
-    document.head.appendChild(link);
+    // Fonts are self-hosted via static/dashboard.css (no external Google Fonts requests).
   }
 
   function ensureStyle() {

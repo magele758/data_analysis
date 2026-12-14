@@ -31,7 +31,7 @@
 .ritual-art { position: absolute; inset: 0; }
 .ritual-hand {
   position: absolute; inset: 0;
-  background: url('/static/cover/creation-touch.webp') center / cover no-repeat;
+  background: url('cover/creation-touch.webp') center / cover no-repeat;
 }
 .ritual-human { clip-path: inset(0 50% 0 0); }
 .ritual-divine { clip-path: inset(0 0 0 50%); }

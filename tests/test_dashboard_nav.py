@@ -53,12 +53,12 @@ GROUPS = [
 ]
 
 SECTION_SCRIPTS = [
-    "/static/sections/ingest.js",
-    "/static/sections/transform.js",
-    "/static/sections/model.js",
-    "/static/sections/analyze.js",
-    "/static/sections/govern.js",
-    "/static/sections/report.js",
+    "static/sections/ingest.js",
+    "static/sections/transform.js",
+    "static/sections/model.js",
+    "static/sections/analyze.js",
+    "static/sections/govern.js",
+    "static/sections/report.js",
 ]
 
 
@@ -86,7 +86,7 @@ def test_section_scripts_and_missing_copy():
     """All section scripts are included; a missing module shows the empty state."""
     for src in SECTION_SCRIPTS:
         assert re.search(r'src="' + re.escape(src) + r'(?:\?[^"]*)?"', HTML)
-    assert 'src="/static/ontology-playground.js"' in HTML
+    assert 'src="static/ontology-playground.js"' in HTML
     assert "DashboardSections" in JS
     assert ".mount" in JS
     assert "这一段还没装上" in JS
@@ -95,7 +95,7 @@ def test_section_scripts_and_missing_copy():
 
 def test_ingest_sidebar_opens_matching_panel():
     """数据 items map onto ingest.js tabs file, db, and trace."""
-    assert re.search(r'src="/static/sections/ingest\.js(?:\?[^"]*)?"', HTML)
+    assert re.search(r'src="static/sections/ingest\.js(?:\?[^"]*)?"', HTML)
     assert "function selectIngestTab(root, view)" in JS
     assert '"import-file": "file"' in JS
     assert '"connect-db": "db"' in JS
@@ -104,7 +104,7 @@ def test_ingest_sidebar_opens_matching_panel():
 
 def test_govern_sidebar_opens_matching_tab():
     """质量 and 激活 share govern.js; the shell selects the sidebar tab after mount."""
-    assert 'src="/static/sections/govern.js"' in HTML
+    assert 'src="static/sections/govern.js"' in HTML
     assert 'data-section="govern"' in HTML
     assert "function selectGovernTab(root, view)" in JS
     assert "data-govern-tab" in JS
@@ -147,7 +147,7 @@ def test_cover_is_the_first_screen():
 
 def test_shell_layout_and_chart_hook():
     """Dark shell: shared tokens, 220px sidebar, one primary button, chart_spec hook."""
-    assert 'href="/static/dashboard.css"' in HTML
+    assert 'href="static/dashboard.css"' in HTML
     assert "width: 220px" in CSS
     assert "--bg: #0e0d0b" in CSS
     assert "--surface: #161410" in CSS

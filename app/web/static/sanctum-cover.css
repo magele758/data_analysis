@@ -1,4 +1,4 @@
-@font-face{font-family:Scholar;src:url(/static/fonts/cormorant-garamond-500.woff2)}
+@font-face{font-family:Scholar;src:url(fonts/cormorant-garamond-500.woff2)}
 #cover{--bg:#090b0b;--surface:#131615;--text:#e5dfd1;--gold:#c3aa77;--muted:#aaa99e;--line:#80765c;--small:16px;--body:18px;--lead:26px;--head:58px}
 #cover *{box-sizing:border-box}
 #cover{scroll-behavior:smooth}

@@ -17,7 +17,7 @@
 .app .content { position: relative; isolation: isolate; }
 .app .content::before {
   content: ''; position: absolute; top: 32px; right: 18px; width: min(560px, 80%); height: 160px;
-  background: url('/static/math-sketches.svg') right top / contain no-repeat;
+  background: url('math-sketches.svg') right top / contain no-repeat;
   opacity: .14; z-index: -1; pointer-events: none;
 }
 .app .group-label { display: flex; align-items: center; gap: 9px; }
@@ -31,7 +31,7 @@
 .app [data-group="examples"] .group-label::before { content: 'Ω'; }
 .app #mount :is(.sec-ingest-result,.sec-transform-result,.sec-model-result,.sec-analyze-result,.sec-govern-result)::after {
   content: ''; display: block; width: 150px; height: 44px; margin: 28px 0 0 auto;
-  background: url('/static/math-sketches.svg') center / contain no-repeat; opacity: .28; pointer-events: none;
+  background: url('math-sketches.svg') center / contain no-repeat; opacity: .28; pointer-events: none;
 }
 .app .sidebar-foot small { display: block; margin-top: 8px; font-size: 8px; }
 @media (max-width:1100px) {

@@ -140,12 +140,37 @@ function authFailureMessage(status) {
   return "";
 }
 
+function appBasePath() {
+  let pathname = "";
+  try {
+    if (typeof location !== "undefined" && location && typeof location.pathname === "string") {
+      pathname = location.pathname;
+    }
+  } catch (err) {
+    pathname = "";
+  }
+  // Terminal segment only, so an earlier "dashboard" in the mount path is kept.
+  const matched = /^(.*)\/dashboard\/?$/.exec(pathname);
+  if (!matched) return "";
+  const trimmed = matched[1].replace(/^\/+|\/+$/g, "");
+  return trimmed ? "/" + trimmed : "";
+}
+
 function apiUrl(path) {
   if (typeof path !== "string" || !path) throw new Error("缺少 API 路径");
-  if (/^[a-z]+:/i.test(path)) throw new Error("仅允许同源 /api/v1");
-  if (path.startsWith("/api/v1/") || path === "/api/v1") return path;
-  if (path.startsWith("/")) return "/api/v1" + path;
-  return "/api/v1/" + path;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(path) || /^\/\//.test(path)) throw new Error("仅允许同源 /api/v1");
+  let normalized = path;
+  if (!(path.startsWith("/api/v1/") || path === "/api/v1")) {
+    normalized = path.startsWith("/") ? "/api/v1" + path : "/api/v1/" + path;
+  }
+  return appBasePath() + normalized;
+}
+
+function staticUrl(path) {
+  let rel = String(path == null ? "" : path).replace(/^\/+/, "");
+  if (!rel.startsWith("static/")) rel = "static/" + rel;
+  const base = appBasePath();
+  return (base ? base + "/" : "/") + rel;
 }
 
 function errorMessage(data, status) {
@@ -528,7 +553,7 @@ function paintPageHeading(id, label, section) {
   const copy = PAGE_HEADINGS[id] || [label, "连接数据，构建关系，让每次洞察都有据可循。"];
   document.getElementById("page-title").textContent = copy[0];
   document.getElementById("page-description").textContent = copy[1];
-  document.getElementById("page-sculpture").src = "/static/cover/" + (section === "analyze" ? "athena" : section === "govern" ? "hermes" : "apollo") + ".jpg";
+  document.getElementById("page-sculpture").src = staticUrl("cover/" + (section === "analyze" ? "athena" : section === "govern" ? "hermes" : "apollo") + ".jpg");
 }
 
 function openView(btn) {
