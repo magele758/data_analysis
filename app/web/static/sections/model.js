@@ -1210,12 +1210,7 @@
   }
 
   function ensureFonts() {
-    if (document.getElementById('sec-model-fonts')) return;
-    const link = document.createElement('link');
-    link.id = 'sec-model-fonts';
-    link.rel = 'stylesheet';
-    link.href = 'https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600&family=Noto+Sans+SC:wght@400;500&family=Noto+Serif+SC:wght@500;600&family=Outfit:wght@300;400;500&display=swap';
-    document.head.appendChild(link);
+    // Fonts are self-hosted via static/dashboard.css (no external Google Fonts requests).
   }
 
   function mount(container, ctx) {

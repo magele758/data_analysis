@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException, Depends, Request, Query, UploadFile,
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.datastructures import MutableHeaders
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -247,6 +247,12 @@ def health_check():
 def get_dashboard():
     with open("app/web/templates/dashboard.html", "r", encoding="utf-8") as f:
         return f.read()
+
+
+@app.get("/dashboard/", include_in_schema=False)
+def redirect_dashboard_trailing_slash(request: Request):
+    target = "../dashboard" + (f"?{request.url.query}" if request.url.query else "")
+    return RedirectResponse(url=target, status_code=307)
 
 # ----------------- Core IQuery Analysis Endpoints -----------------
 
