@@ -57,6 +57,8 @@ class PipelineDAG:
                 lineage.record_dependency(dep, m.name)
 
     def register_model(self, model: DAGModel) -> DAGModel:
+        # Reject file scans at registration, not only when the model later runs.
+        safe_model_sql(model.sql)
         with self._lock:
             if not model.depends_on:
                 inferred = []

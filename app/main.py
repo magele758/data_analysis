@@ -674,8 +674,20 @@ def api_query_semantic_metrics(req: SemanticQueryRequest):
         else bool(req.endorsed_only)
     )
     try:
-        warnings = store.check_endorsement_warnings(req.metric_names, endorsed_only=enforce_endorsed)
-        sql = store.compile_governed(req.metric_names, req.dimensions, req.filters, req.order_by, req.limit)
+        if req.as_of:
+            decision = store.query_as_of(
+                req.metric_names, req.as_of, req.dimensions, req.filters, req.order_by, req.limit,
+            )
+            if decision["status"] == "UNDETERMINED":
+                return {"status": "UNDETERMINED", "conflicts": decision.get("conflicts") or [], "sql": []}
+            if decision["status"] != "ANSWERABLE":
+                raise ValueError(decision.get("reason") or "Metric is not answerable")
+            sql = decision["sql"]
+            warnings = []
+            enforce_endorsed = True
+        else:
+            warnings = store.check_endorsement_warnings(req.metric_names, endorsed_only=enforce_endorsed)
+            sql = store.compile_governed(req.metric_names, req.dimensions, req.filters, req.order_by, req.limit)
         res = run_duckdb_sql(req.session_id, sql, limit=req.limit, governed=True, endorsed_only=enforce_endorsed)
     except (ValueError, PermissionError) as exc:
         raise _client_error(exc) from exc

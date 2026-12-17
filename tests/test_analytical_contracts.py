@@ -184,7 +184,7 @@ def test_rest_mcp_same_contract(sample,name,model,kwargs):
     import app.mcp_server as mcp
     old=settings.API_KEYS;settings.API_KEYS='test-api-key'
     try:
-        req=model(**args(sample),**kwargs)
+        req=model(**args(sample),endorsed_only=False,**kwargs)
         client=TestClient(app,headers={'X-API-Key':'test-api-key'})
         http=client.post('/api/v1/tools/'+name,json=req.model_dump(mode='json'))
         assert http.status_code==200,http.text
@@ -229,7 +229,8 @@ def test_real_mcp_transport_schema_and_execution(sample):
             tools={t.name:t for t in await client.list_tools()}
             for name in ['compare_metric','decompose_change','analyze_sensitivity']:
                 assert 'request' in tools[name].inputSchema['properties']
-            result=await client.call_tool('compare_metric',{'request':args(sample)})
+            opted=args(sample); opted['endorsed_only']=False
+            result=await client.call_tool('compare_metric',{'request':opted})
             data=json.loads(result.content[0].text)
             assert data['result']['comparison']['delta']==400
             assert data['evidence']['schema_version']=='2.0'

@@ -8,23 +8,8 @@ from app.cluster.session_manager import SessionManager
 from app.config import settings
 from app.distributed_ops.ray_exec import partition_count, partitioned_pearson_sums
 from app.engine.evidence import Stopwatch, evidence
+from app.engine.multiple_testing import benjamini_hochberg as _bh_qvalues
 from app.engine.sql_guard import safe_columns, safe_ident, safe_table_ref
-
-
-def _bh_qvalues(p_values: List[float]) -> List[float]:
-    """Benjamini-Hochberg q-values, capped at 1, in the input order."""
-    m = len(p_values)
-    if m == 0:
-        return []
-    order = sorted(range(m), key=lambda i: p_values[i])
-    q = [1.0] * m
-    running = 1.0
-    for rank_from_end, idx in enumerate(reversed(order)):
-        k = m - rank_from_end
-        raw = p_values[idx] * m / k
-        running = min(running, raw)
-        q[idx] = min(1.0, running)
-    return q
 
 
 def _pearson_from_sums(n: int, sx: float, sy: float, sxx: float, syy: float, sxy: float):

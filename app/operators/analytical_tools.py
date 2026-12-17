@@ -57,8 +57,11 @@ class Context:
                     self.warnings.append(f"Dataset '{req.dataset_name}' has warning status" + (f": {note}" if note else "."))
         except ValueError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            raise ValueError(
+                f"Endorsement registry unavailable; fail-closed, refusing query on '{req.dataset_name}' "
+                f"({type(exc).__name__}: {exc})"
+            ) from exc
         self.cte=f"""WITH raw AS (SELECT *,ROW_NUMBER() OVER() AS __da_id,{date_expr} AS __da_date,{instant} AS __da_at FROM {self.table}{where}),
           checked AS (SELECT *,({valid}) AS __da_valid FROM raw),
           data AS (SELECT *,CASE WHEN {self.b} THEN 'base' ELSE 'current' END AS __da_period FROM checked

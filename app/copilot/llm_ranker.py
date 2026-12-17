@@ -81,16 +81,31 @@ def _http_rank(brief: Sequence[Dict[str, Any]]) -> List[str]:
 def rank_insights(
     insights: List[Dict[str, Any]],
     transport: Optional[Transport] = None,
+    allowed_ids: Optional[Sequence[str]] = None,
 ) -> tuple[List[Dict[str, Any]], Dict[str, str]]:
-    ordered = sorted(insights, key=lambda item: item.get("severity") or 0.0, reverse=True)
+    """Reorder insights. `allowed_ids` is the only set an LLM may permute.
+
+    Ids outside that set stay after the ranked prefix, in their incoming order.
+    A transport that names a blocked id cannot pull it forward.
+    """
+    if allowed_ids is None:
+        pool = list(insights)
+        held = []
+    else:
+        allowed = set(allowed_ids)
+        pool = [item for item in insights if item.get("id") in allowed]
+        held = [item for item in insights if item.get("id") not in allowed]
+    ordered = sorted(pool, key=lambda item: item.get("severity") or 0.0, reverse=True)
     severity_meta = {
         "ranking_method": "severity",
         "caveat": "No LLM endpoint configured. Ranked by severity.",
     }
-    if not ordered:
+    if not ordered and not held:
         return ordered, {"ranking_method": "severity", "caveat": "No insights to rank."}
+    if not ordered:
+        return list(held), severity_meta
     if transport is None and not settings.LLM_BASE_URL:
-        return ordered, severity_meta
+        return ordered + held, severity_meta
     try:
         brief = [_brief(item) for item in ordered]
         id_order = transport(brief) if transport is not None else _http_rank(brief)
@@ -106,15 +121,18 @@ def rank_insights(
                 ranked.append(item)
         if not ranked:
             raise ValueError("LLM returned no known ids")
-        return ranked, {
+        caveat = (
+            "LLM reordered insight ids using titles, severity, and evidence fields. "
+            "It did not recompute statistics."
+        )
+        if held:
+            caveat += " Ids that failed the q threshold were not eligible for reranking."
+        return ranked + held, {
             "ranking_method": "llm",
-            "caveat": (
-                "LLM reordered insight ids using titles, severity, and evidence fields. "
-                "It did not recompute statistics."
-            ),
+            "caveat": caveat,
         }
     except Exception as exc:
-        return ordered, {
+        return ordered + held, {
             "ranking_method": "severity",
             "caveat": f"LLM rerank failed ({type(exc).__name__}). Ranked by severity.",
         }

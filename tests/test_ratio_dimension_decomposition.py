@@ -199,7 +199,7 @@ def test_rest_mcp_same_result_and_evidence(sess):
     import app.mcp_server as mcp
     old = settings.API_KEYS;settings.API_KEYS = 'test-api-key'
     try:
-        req = DecompositionRequest(**args(sess))
+        req = DecompositionRequest(**args(sess, endorsed_only=False))
         client = TestClient(app, headers={'X-API-Key': 'test-api-key'})
         http = client.post('/api/v1/tools/decompose_change', json=req.model_dump(mode='json'))
         assert http.status_code == 200, http.text

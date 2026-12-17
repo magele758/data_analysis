@@ -4,14 +4,7 @@ import duckdb
 import pyarrow as pa
 from app.cluster.session_manager import SessionManager
 from app.engine.arrow_utils import ArrowUtils
-
-# Only function-call shapes: name (optionally quoted, optionally schema-qualified) followed by `(`,
-# allowing whitespace and comments in between. Plain column references such as "read_csv" pass.
-_EXTERNAL_FN = re.compile(
-    r'(?:(?:"|\b)(?:read_csv|read_csv_auto|read_parquet|read_json|read_json_auto|read_blob|read_text'
-    r'|iceberg_scan|postgres_scan|mysql_scan|sqlite_scan|httpfs|query_table)(?:"|\b))(?:\s|/\*[\s\S]*?\*/|--[^\n]*(?:\n|$))*\(',
-    re.IGNORECASE,
-)
+from app.engine.sql_guard import EXTERNAL_FN_RE as _EXTERNAL_FN
 # Backing scans registered for mounted Parquet views are internal; never addressable from SQL.
 _INTERNAL_BACKING = re.compile(r"_parquet_[a-f0-9]{32}", re.IGNORECASE)
 

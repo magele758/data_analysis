@@ -25,6 +25,7 @@ import duckdb
 
 from app.cluster.session_manager import SessionManager
 from app.copilot.llm_ranker import rank_insights
+from app.engine.multiple_testing import benjamini_hochberg
 from app.operators.eda import run_eda_profile
 from app.operators.correlation import run_correlation_analysis
 from app.operators.insights.outliers import detect_outliers
@@ -84,6 +85,76 @@ def _intent_actions(intent: Optional[str]) -> set:
     if any(k in text for k in ["趋势", "trend", "增长", "下降", "时间"]):
         wanted.add("trend")
     return wanted or all_actions
+
+
+_FAMILIES = ("anomaly", "correlation", "dominance", "trend")
+_Q_ALPHA = 0.05
+
+
+def _insight_p(insight: Dict[str, Any]) -> Optional[float]:
+    evidence = insight.get("evidence") if isinstance(insight.get("evidence"), dict) else {}
+    for source in (evidence, evidence.get("evidence") if isinstance(evidence.get("evidence"), dict) else {}):
+        if isinstance(source, dict) and source.get("p_value") is not None:
+            try:
+                return float(source["p_value"])
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _sql_list(insight: Dict[str, Any]) -> List[str]:
+    evidence = insight.get("evidence") if isinstance(insight.get("evidence"), dict) else {}
+    found: List[str] = []
+    if isinstance(evidence.get("sql"), list):
+        found.extend(str(item) for item in evidence["sql"] if item)
+    nested = evidence.get("evidence")
+    if isinstance(nested, dict) and isinstance(nested.get("sql"), list):
+        found.extend(str(item) for item in nested["sql"] if item)
+    return found
+
+
+def apply_family_bh(insights: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Benjamini-Hochberg within each insight family, before ranking or narration.
+
+    Insights with no p-value are selection=rule and are never called significant.
+    Dominance without aggregate SQL cannot enter a claim sentence.
+    """
+    families: Dict[str, List[Dict[str, Any]]] = {}
+    for insight in insights:
+        family = insight.get("type") if insight.get("type") in _FAMILIES else "other"
+        insight["family"] = family
+        families.setdefault(family, []).append(insight)
+    for group in families.values():
+        tested = []
+        for insight in group:
+            p_value = _insight_p(insight)
+            if p_value is None:
+                insight["selection"] = "rule"
+                insight["q_value"] = None
+            else:
+                insight["_p"] = p_value
+                tested.append(insight)
+        m = len(tested)
+        q_values = benjamini_hochberg([item["_p"] for item in tested]) if tested else []
+        for insight, q_value in zip(tested, q_values):
+            insight["selection"] = "bh"
+            insight["q_value"] = round(float(q_value), 6)
+            insight["m"] = m
+            insight.pop("_p", None)
+        for insight in group:
+            if insight.get("selection") == "rule":
+                insight["m"] = m
+                if insight.get("family") == "dominance" and not _sql_list(insight):
+                    insight["claim_eligible"] = False
+                else:
+                    insight["claim_eligible"] = True
+            else:
+                q_value = insight.get("q_value")
+                insight["claim_eligible"] = q_value is not None and q_value <= _Q_ALPHA
+            if insight.get("selection") == "rule" or not insight.get("claim_eligible"):
+                statement = str(insight.get("statement") or "")
+                insight["statement"] = statement.replace("显著", "")
+    return insights
 
 
 def _mk(insight_id, itype, title, detail, severity, columns, evidence):
@@ -322,7 +393,9 @@ def _discover(
             except Exception as exc:
                 _fail("trend", m, exc)
 
-    insights, rank_meta = rank_insights(insights)
+    apply_family_bh(insights)
+    claim_ids = [item["id"] for item in insights if item.get("claim_eligible")]
+    insights, rank_meta = rank_insights(insights, allowed_ids=claim_ids)
     insights = insights[:max_insights]
     for ins in insights:
         src, params = v2_ctx.get(ins["id"], (None, {}))
@@ -360,7 +433,7 @@ def _evidence_v2(session_id, dataset_name, insight, src, params, tcol, profile) 
         duration = float(src.get("duration_ms") or 0.0)
     except (TypeError, ValueError):
         duration = 0.0
-    return structured_evidence(
+    ev = structured_evidence(
         operator=str(src.get("operator") or f"discover_insights.{itype}"),
         method=str(src.get("method") or itype),
         session_id=session_id,
@@ -387,6 +460,11 @@ def _evidence_v2(session_id, dataset_name, insight, src, params, tcol, profile) 
         sql=[str(q) for q in (src.get("sql") or [])],
         duration_ms=duration,
     )
+    ev["family"] = insight.get("family")
+    ev["m"] = insight.get("m")
+    ev["q_value"] = insight.get("q_value")
+    ev["selection"] = insight.get("selection")
+    return ev
 
 
 def _truncation_block(insight: Dict[str, Any]) -> Dict[str, Any]:
@@ -510,35 +588,65 @@ def _build_graph(insights: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {"nodes": nodes, "edges": edges}
 
 
+def _is_claim(insight: Dict[str, Any]) -> bool:
+    if "claim_eligible" in insight:
+        return bool(insight["claim_eligible"])
+    return True
+
+
 def _build_narrative(dataset_name, profile, insights, graph, intent, next_actions=None) -> Dict[str, Any]:
-    """Compose a coherent data story from the ranked insights and their relationships."""
+    """Compose a data story. Only q-passing or evidenced rule insights open the story.
+
+    Statistical insights with q > 0.05 stay in the appendix and are not called significant.
+    """
     rows = profile.get("total_rows", "?")
     score = profile.get("quality_score", "?")
     headline = f"【数据故事 · {dataset_name}】{rows} 行，数据质量 {score}/100。"
     if intent:
         headline += f" 围绕意图「{intent}」的自动洞察："
+    claims = [item for item in insights if _is_claim(item)]
+    appendix = [item for item in insights if not _is_claim(item)]
     if not insights:
         return {"headline": headline, "sections": ["未发现显著洞察（可放宽阈值或指定 target_metric/time_col/category_col）。"], "recommendation": None}
 
     sections = []
     by_type: Dict[str, List[str]] = {}
-    for i in insights:
-        by_type.setdefault(i["type"], []).append(i["statement"])
+    for item in claims:
+        text = item["statement"]
+        if item.get("selection") == "rule":
+            text = text.replace("显著", "")
+        by_type.setdefault(item["type"], []).append(text)
     type_label = {"anomaly": "异常", "correlation": "相关性", "dominance": "集中度", "trend": "趋势"}
-    for t, stmts in by_type.items():
-        sections.append(f"{type_label.get(t, t)}：" + " ".join(stmts))
+    for kind, stmts in by_type.items():
+        sections.append(f"{type_label.get(kind, kind)}：" + " ".join(stmts))
+    if not claims:
+        sections.append("未发现通过族内 BH 校正（q≤0.05）的主张。下列信号只放附录，不得称为显著。")
 
-    if graph["edges"]:
-        rel = "；".join(f"{e['source']}↔{e['target']}（{e['relation']}）" for e in graph["edges"][:5])
+    claim_ids = {item["id"] for item in claims}
+    claim_edges = [edge for edge in graph.get("edges") or [] if edge["source"] in claim_ids and edge["target"] in claim_ids]
+    if claim_edges:
+        rel = "；".join(f"{edge['source']}↔{edge['target']}（{edge['relation']}）" for edge in claim_edges[:5])
         sections.append(f"洞察关联：{rel}。多条洞察围绕同一指标/维度，提示存在共同的业务驱动因子，可进一步做归因下钻。")
 
-    top = insights[0]
-    if next_actions:
-        tools = " → ".join(dict.fromkeys(a["tool"] for a in next_actions))
-        recommendation = (
-            f"优先关注「{top['title']}」（严重度 {top['severity']}），建议按 next_actions 中的契约工具核查：{tools}。"
-            "调用前由调用方补齐 caller_must_fill（含 time.complete_until 数据完整性水位，引擎不代填）。"
-        )
+    if appendix:
+        notes = []
+        for item in appendix:
+            text = str(item.get("statement") or "").replace("显著", "")
+            q_value = item.get("q_value")
+            tag = f"q={q_value}" if q_value is not None else "无校正 p 值"
+            notes.append(f"{item.get('title')}（{tag}）：{text}")
+        sections.append("附录（未进入主张，不得称为显著）：" + " ".join(notes))
+
+    if claims:
+        top = claims[0]
+        if next_actions:
+            tools = " → ".join(dict.fromkeys(action["tool"] for action in next_actions))
+            recommendation = (
+                f"优先关注「{top['title']}」（严重度 {top['severity']}），建议按 next_actions 中的契约工具核查：{tools}。"
+                "调用前由调用方补齐 caller_must_fill（含 time.complete_until 数据完整性水位，引擎不代填）。"
+            )
+        else:
+            recommendation = f"优先关注「{top['title']}」（严重度 {top['severity']}），未识别到数值指标，请指定 target_metric 后再生成契约工具调用模板。"
     else:
-        recommendation = f"优先关注「{top['title']}」（严重度 {top['severity']}），未识别到数值指标，请指定 target_metric 后再生成契约工具调用模板。"
+        recommendation = "没有通过族内 BH 校正的主张句。附录中的信号不得称为显著。"
     return {"headline": headline, "sections": sections, "recommendation": recommendation}

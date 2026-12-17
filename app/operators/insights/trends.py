@@ -54,6 +54,10 @@ def detect_trends(
     # r² of 0.01 is the small-effect floor. A tiny slope with a tiny p-value stays non-significant.
     effect_ok = bool(r_squared >= 0.01)
     significant = bool(p_value < 0.05 and effect_ok)
+    caveats = [] if effect_ok else ["r squared is under 0.01, so the trend is not called significant."]
+    gap_note = _unequal_gap_caveat(df[time_col])
+    if gap_note:
+        caveats.append(gap_note)
 
     return {
         "time_col": time_col,
@@ -71,6 +75,27 @@ def detect_trends(
             sql=[sql],
             rows_used=int(len(df)),
             duration_ms=clock.ms(),
-            caveats=[] if effect_ok else ["r squared is under 0.01, so the trend is not called significant."],
+            caveats=caveats,
         ),
     }
+
+
+def _unequal_gap_caveat(times) -> Optional[str]:
+    """Flag a time column whose successive gaps are not equal.
+
+    linregress uses point order, so an irregular clock is not an elapsed-time slope.
+    """
+    try:
+        import pandas as pd
+        parsed = pd.to_datetime(times, errors="coerce").dropna()
+    except Exception:
+        return None
+    if len(parsed) < 3:
+        return None
+    deltas = parsed.sort_values().diff().dt.total_seconds().dropna()
+    positive = deltas[deltas > 0]
+    if len(positive) < 2:
+        return None
+    if float(positive.max()) > float(positive.min()) * 1.5:
+        return "Time column has unequal gaps; the slope uses point order, not elapsed time."
+    return None

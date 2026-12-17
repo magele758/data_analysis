@@ -1,5 +1,6 @@
 import hashlib
 import threading
+from datetime import datetime, timezone
 from typing import Dict, List, Any, Optional
 from pydantic import BaseModel, Field
 from app.catalog.metadata_db import MetadataDB
@@ -21,6 +22,12 @@ class MetricDefinition(BaseModel):
     endorsement_status: str = "draft" # endorsed, draft, deprecated, warning
     endorsement_note: str = ""
     endorsed_by: Optional[str] = None
+    # Bi-temporal definition. None means open. valid_to is exclusive.
+    valid_from: Optional[str] = None
+    valid_to: Optional[str] = None
+    known_at: Optional[str] = None
+    definition_hash: Optional[str] = None
+    supersedes: Optional[str] = None
 
 class SemanticMetricStore:
     """Semantic metric layer. Default ("_global") namespace is DB-backed; per-session
@@ -34,6 +41,7 @@ class SemanticMetricStore:
         self.persistent = persistent or db is not None
         self.db = db if db is not None else (MetadataDB.get_instance() if persistent else None)
         self._metrics: Dict[str, MetricDefinition] = {}
+        self._versions: Dict[str, List[MetricDefinition]] = {}
         self._models: Dict[str, "SemanticModel"] = {}
         if self.persistent and self.db is not None:
             self._restore_models()
@@ -49,12 +57,74 @@ class SemanticMetricStore:
             self._models[row["name"]] = SemanticModel(**row)
 
     def register_metric(self, metric: MetricDefinition) -> MetricDefinition:
+        metric = self._stamp_version(metric)
         with self._lock:
-            if self.persistent:
+            if self.persistent and self.db is not None:
                 self.db.save_metric(metric.model_dump())
             else:
                 self._metrics[metric.name] = metric
+                self._remember_version(metric)
             return metric
+
+    def _definition_hash(self, metric: MetricDefinition) -> str:
+        raw = "|".join([
+            metric.name,
+            metric.table_name,
+            metric.formula,
+            metric.aggregation_type or "",
+            metric.numerator_metric or "",
+            metric.denominator_metric or "",
+            ",".join(metric.dimensions or []),
+            metric.filter_expr or "",
+        ])
+        return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+    def _stamp_version(self, metric: MetricDefinition) -> MetricDefinition:
+        known = metric.known_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return metric.model_copy(update={
+            "definition_hash": self._definition_hash(metric),
+            "known_at": known,
+        })
+
+    def _remember_version(self, metric: MetricDefinition) -> None:
+        bucket = self._versions.setdefault(metric.name, [])
+        key = (metric.definition_hash, metric.known_at, metric.valid_from, metric.valid_to, metric.supersedes)
+        kept: List[MetricDefinition] = []
+        replaced = False
+        for old in bucket:
+            old_key = (old.definition_hash, old.known_at, old.valid_from, old.valid_to, old.supersedes)
+            if old_key == key:
+                kept.append(metric)
+                replaced = True
+            else:
+                kept.append(old)
+        if not replaced:
+            kept.append(metric)
+        self._versions[metric.name] = kept
+
+    def _lookup(self, name: str, resolved: Optional[Dict[str, MetricDefinition]] = None) -> Optional[MetricDefinition]:
+        if resolved and name in resolved:
+            return resolved[name]
+        return self.get_metric(name)
+
+    def _versions_of(self, name: str) -> List[MetricDefinition]:
+        if self.persistent and self.db is not None:
+            rows = self.db.list_metric_versions(name)
+            if rows:
+                return [self._hydrate(row) for row in rows]
+            head = self.get_metric(name)
+            return [head] if head is not None else []
+        remembered = list(self._versions.get(name, []))
+        if remembered:
+            return remembered
+        head = self._metrics.get(name)
+        return [head] if head is not None else []
+
+    def _hydrate(self, data: Dict[str, Any]) -> MetricDefinition:
+        metric = MetricDefinition(**{k: v for k, v in data.items() if k in MetricDefinition.model_fields})
+        if not metric.definition_hash:
+            metric = metric.model_copy(update={"definition_hash": self._definition_hash(metric)})
+        return metric
 
     def get_metric(self, metric_name: str) -> Optional[MetricDefinition]:
         with self._lock:
@@ -75,14 +145,15 @@ class SemanticMetricStore:
         dimensions: Optional[List[str]] = None,
         filters: Optional[str] = None,
         order_by: Optional[str] = None,
-        limit: int = 100
+        limit: int = 100,
+        resolved: Optional[Dict[str, MetricDefinition]] = None,
     ) -> str:
         """Compile standardized semantic metrics and dimensions into executable DuckDB SQL."""
         if not metric_names:
             raise ValueError("metric_names cannot be empty")
 
         with self._lock:
-            first_m = self.get_metric(metric_names[0])
+            first_m = self._lookup(metric_names[0], resolved)
             if not first_m:
                 raise ValueError(f"Metric '{metric_names[0]}' not defined in Semantic Store")
             
@@ -94,7 +165,7 @@ class SemanticMetricStore:
                     select_parts.append(safe_ident(dim))
 
             for m_name in metric_names:
-                m_def = self.get_metric(m_name)
+                m_def = self._lookup(m_name, resolved)
                 if not m_def:
                     raise ValueError(f"Metric '{m_name}' not defined in Semantic Store")
                 if m_def.table_name != table_name:
@@ -106,7 +177,7 @@ class SemanticMetricStore:
                             f"Metric '{m_name}' does not declare dimension(s) {unknown}. "
                             f"Declared: {list(m_def.dimensions)}"
                         )
-                select_parts.append(f"({safe_predicate(self._formula_sql(m_def))}) AS {safe_ident(m_name)}")
+                select_parts.append(f"({safe_predicate(self._formula_sql(m_def, resolved))}) AS {safe_ident(m_name)}")
 
             sql = f"SELECT {', '.join(select_parts)} FROM {safe_table_ref(table_name)}"
 
@@ -114,7 +185,7 @@ class SemanticMetricStore:
             if filters:
                 raw_wheres.append(filters)
             for m_name in metric_names:
-                defined = self.get_metric(m_name)
+                defined = self._lookup(m_name, resolved)
                 if defined is not None and defined.filter_expr:
                     raw_wheres.append(defined.filter_expr)
             where_sql = _where_sql(raw_wheres)
@@ -133,12 +204,12 @@ class SemanticMetricStore:
             sql += f" LIMIT {int(limit)}"
             return sql
 
-    def _formula_sql(self, metric: MetricDefinition) -> str:
+    def _formula_sql(self, metric: MetricDefinition, resolved: Optional[Dict[str, MetricDefinition]] = None) -> str:
         """Aggregate expression. RATIO divides two aggregates; it does not average a row ratio."""
         if (metric.aggregation_type or "").upper() != "RATIO":
             return metric.formula
-        num = self.get_metric(metric.numerator_metric or "")
-        den = self.get_metric(metric.denominator_metric or "")
+        num = self._lookup(metric.numerator_metric or "", resolved)
+        den = self._lookup(metric.denominator_metric or "", resolved)
         if num is None or den is None:
             raise ValueError(
                 f"RATIO metric '{metric.name}' requires numerator_metric and denominator_metric "
@@ -177,6 +248,172 @@ class SemanticMetricStore:
     def get_model(self, model_name: str) -> Optional["SemanticModel"]:
         with self._lock:
             return self._models.get(model_name)
+
+    def check_answerable(self, metric_or_question: str, as_of: Optional[str] = None) -> Dict[str, Any]:
+        """Certify a metric before any SQL is compiled.
+
+        UNANSWERABLE returns an empty sql string and does not read session tables.
+        Overlapping endorsed definitions are UNANSWERABLE here; query_as_of reports UNDETERMINED.
+        """
+        name = (metric_or_question or "").strip()
+        if as_of:
+            decision = self.query_as_of([name], as_of)
+            if decision["status"] == "ANSWERABLE":
+                return {
+                    "status": "ANSWERABLE",
+                    "metric_id": decision.get("metric_id") or name,
+                    "sql": decision.get("sql") or "",
+                    "reason": decision.get("reason") or "",
+                }
+            return {
+                "status": "UNANSWERABLE",
+                "metric_id": name,
+                "sql": "",
+                "reason": decision.get("reason") or "Metric is not answerable at the requested time.",
+            }
+        metric = self.get_metric(name)
+        if metric is None:
+            return {
+                "status": "UNANSWERABLE",
+                "metric_id": name,
+                "sql": "",
+                "reason": f"No metric named '{name}' is registered. Refusing to scan raw tables.",
+            }
+        status = (metric.endorsement_status or "draft").lower()
+        if status != "endorsed":
+            return {
+                "status": "UNANSWERABLE",
+                "metric_id": metric.name,
+                "sql": "",
+                "reason": (
+                    f"Metric '{metric.name}' is {status}, not endorsed. "
+                    "SQL is not compiled until endorse_context_asset promotes it."
+                ),
+            }
+        model = self._model_for_table(metric.table_name)
+        if model is not None and (model.endorsement_status or "draft").lower() != "endorsed":
+            return {
+                "status": "UNANSWERABLE",
+                "metric_id": metric.name,
+                "sql": "",
+                "reason": (
+                    f"Semantic model '{model.name}' for '{metric.table_name}' is "
+                    f"{(model.endorsement_status or 'draft').lower()}, not endorsed."
+                ),
+            }
+        try:
+            sql = self.compile_governed([metric.name])
+        except ValueError as exc:
+            return {
+                "status": "UNANSWERABLE",
+                "metric_id": metric.name,
+                "sql": "",
+                "reason": str(exc),
+            }
+        return {"status": "ANSWERABLE", "metric_id": metric.name, "sql": sql, "reason": ""}
+
+    def query_as_of(
+        self,
+        metric_names: List[str],
+        as_of: str,
+        dimensions: Optional[List[str]] = None,
+        filters: Optional[str] = None,
+        order_by: Optional[str] = None,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        """Compile only endorsed definitions known by as_of whose validity covers as_of.
+
+        Two different definition hashes covering the same instant are UNDETERMINED with sql=[].
+        """
+        if not metric_names:
+            return {
+                "status": "UNANSWERABLE",
+                "metric_id": "",
+                "sql": "",
+                "reason": "metric_names cannot be empty",
+                "conflicts": [],
+            }
+        resolved: Dict[str, MetricDefinition] = {}
+        conflicts: List[Dict[str, Any]] = []
+        with self._lock:
+            for name in metric_names:
+                decision = self._covering_versions(name, as_of)
+                if decision["status"] == "UNDETERMINED":
+                    conflicts.extend(decision["conflicts"])
+                    continue
+                if decision["status"] != "ANSWERABLE":
+                    return {
+                        "status": "UNANSWERABLE",
+                        "metric_id": name,
+                        "sql": "",
+                        "reason": decision["reason"],
+                        "conflicts": [],
+                    }
+                resolved[name] = decision["metric"]
+            if conflicts:
+                return {
+                    "status": "UNDETERMINED",
+                    "metric_id": metric_names[0],
+                    "sql": [],
+                    "reason": "Overlapping endorsed definitions disagree. Refusing last-write-wins.",
+                    "conflicts": conflicts,
+                }
+            try:
+                sql = self.compile_governed(
+                    metric_names, dimensions, filters, order_by, limit, resolved=resolved,
+                )
+            except ValueError as exc:
+                return {
+                    "status": "UNANSWERABLE",
+                    "metric_id": metric_names[0],
+                    "sql": "",
+                    "reason": str(exc),
+                    "conflicts": [],
+                }
+        return {
+            "status": "ANSWERABLE",
+            "metric_id": metric_names[0],
+            "sql": sql,
+            "reason": "",
+            "conflicts": [],
+            "definition_hash": resolved[metric_names[0]].definition_hash,
+        }
+
+    def _covering_versions(self, name: str, as_of: str) -> Dict[str, Any]:
+        stamp = _as_stamp(as_of)
+        chosen: Dict[str, MetricDefinition] = {}
+        for metric in self._versions_of(name):
+            if (metric.endorsement_status or "draft").lower() != "endorsed":
+                continue
+            if not _interval_covers(metric, stamp):
+                continue
+            digest = metric.definition_hash or self._definition_hash(metric)
+            previous = chosen.get(digest)
+            if previous is None or _as_stamp(metric.known_at or "") >= _as_stamp(previous.known_at or ""):
+                chosen[digest] = metric
+        if len(chosen) >= 2:
+            conflicts = []
+            for digest, metric in chosen.items():
+                conflicts.append({
+                    "metric_id": metric.name,
+                    "name": metric.name,
+                    "definition_hash": digest,
+                    "formula": metric.formula,
+                    "valid_from": metric.valid_from,
+                    "valid_to": metric.valid_to,
+                    "known_at": metric.known_at,
+                    "supersedes": metric.supersedes,
+                    "endorsement_status": metric.endorsement_status,
+                })
+            return {"status": "UNDETERMINED", "conflicts": conflicts}
+        if len(chosen) == 1:
+            metric = next(iter(chosen.values()))
+            return {"status": "ANSWERABLE", "metric": metric, "reason": ""}
+        return {
+            "status": "UNANSWERABLE",
+            "reason": f"No endorsed definition of '{name}' covers as_of={as_of}.",
+            "conflicts": [],
+        }
 
     def endorse_metric(
         self,
@@ -256,7 +493,7 @@ class SemanticMetricStore:
     def import_dbt_semantic_yaml(
         self,
         yaml_content: str,
-        default_endorsement_status: str = "endorsed",
+        default_endorsement_status: str = "draft",
     ) -> Dict[str, Any]:
         """Parse dbt Semantic Layer (MetricFlow) / OSI YAML and register SemanticModels and MetricDefinitions."""
         import re
@@ -594,6 +831,7 @@ class SemanticMetricStore:
         filters: Optional[str] = None,
         order_by: Optional[str] = None,
         limit: int = 100,
+        resolved: Optional[Dict[str, MetricDefinition]] = None,
     ) -> str:
         """Compile metrics by aggregating each one on its own table, then joining.
 
@@ -606,13 +844,13 @@ class SemanticMetricStore:
             raise ValueError("metric_names cannot be empty")
         metrics = []
         for name in metric_names:
-            metric = self.get_metric(name)
+            metric = self._lookup(name, resolved)
             if metric is None:
                 raise ValueError(f"Metric '{name}' not defined in Semantic Store")
             metrics.append(metric)
 
         if all(self._model_for_table(m.table_name) is None for m in metrics):
-            return self.compile_query(metric_names, dimensions, filters, order_by, limit)
+            return self.compile_query(metric_names, dimensions, filters, order_by, limit, resolved=resolved)
 
         ctes = []
         for metric in metrics:
@@ -624,7 +862,7 @@ class SemanticMetricStore:
                     raise ValueError(
                         f"Cumulative metric '{metric.name}' compiles on the model time spine only"
                     )
-                ctes.append(self._cumulative_cte(metric, model, filters))
+                ctes.append(self._cumulative_cte(metric, model, filters, resolved))
                 continue
             joins = []
             group_exprs = []
@@ -653,7 +891,7 @@ class SemanticMetricStore:
             group_sql = f" GROUP BY {', '.join(str(i + 1) for i in range(len(select_dims)))}" if select_dims else ""
             ctes.append(
                 f"{safe_ident(metric.name + '_agg')} AS ("
-                f"SELECT {dim_sql}({safe_predicate(self._formula_sql(metric))}) AS {safe_ident(metric.name)} "
+                f"SELECT {dim_sql}({safe_predicate(self._formula_sql(metric, resolved))}) AS {safe_ident(metric.name)} "
                 f"FROM {from_sql}{where}{group_sql})"
             )
 
@@ -688,6 +926,7 @@ class SemanticMetricStore:
         metric: "MetricDefinition",
         model: "SemanticModel",
         filters: Optional[str] = None,
+        resolved: Optional[Dict[str, MetricDefinition]] = None,
     ) -> str:
         if not model.agg_time_dimension:
             raise ValueError(f"Cumulative metric '{metric.name}' requires agg_time_dimension on its model")
@@ -702,7 +941,7 @@ class SemanticMetricStore:
             f"{safe_ident(metric.name + '_agg')} AS ("
             f"WITH daily AS ("
             f"SELECT CAST({time_col} AS DATE) AS {safe_ident('metric_time')}, "
-            f"({safe_predicate(self._formula_sql(metric))}) AS v "
+            f"({safe_predicate(self._formula_sql(metric, resolved))}) AS v "
             f"FROM {safe_table_ref(model.table_name)}{where} GROUP BY 1), "
             f"spine AS ("
             f"SELECT CAST(d AS DATE) AS {safe_ident('metric_time')} FROM generate_series("
@@ -732,6 +971,32 @@ class SemanticModel(BaseModel):
     endorsement_status: str = "draft" # endorsed, draft, deprecated, warning
     endorsement_note: str = ""
     endorsed_by: Optional[str] = None
+
+
+def _as_stamp(value: Optional[str]) -> str:
+    """Normalize a date or timestamp so lexicographic order matches time order."""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    if len(text) == 10:
+        return text + "T00:00:00Z"
+    return text
+
+
+def _interval_covers(metric: MetricDefinition, as_of: str) -> bool:
+    """known_at <= as_of and [valid_from, valid_to) covers as_of. Open ends are unbounded."""
+    known = _as_stamp(metric.known_at)
+    if known and known > as_of:
+        return False
+    start = _as_stamp(metric.valid_from)
+    if start and start > as_of:
+        return False
+    end = _as_stamp(metric.valid_to)
+    if end and not (as_of < end):
+        return False
+    return True
 
 
 def _where_sql(parts: List[str]) -> str:

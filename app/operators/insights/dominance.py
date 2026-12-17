@@ -1,6 +1,7 @@
 from typing import Dict, Any
 import numpy as np
 from app.cluster.session_manager import SessionManager
+from app.engine.evidence import evidence
 from app.engine.sql_guard import safe_ident, safe_table_ref
 
 def detect_dominance(
@@ -32,7 +33,18 @@ def detect_dominance(
     n = len(vals)
 
     if n == 0 or total_sum == 0:
-        return {"gini_coefficient": 0.0, "top_k_share_pct": 0.0}
+        return {
+            "gini_coefficient": 0.0,
+            "top_k_share_pct": 0.0,
+            "sql": [sql],
+            "evidence": evidence(
+                operator="dominance",
+                method="gini",
+                sql=[sql],
+                rows_used=int(n),
+                caveats=["No positive category totals, so concentration is not a claim."],
+            ),
+        }
 
     sorted_vals = np.sort(vals)
     cum_vals = np.cumsum(sorted_vals)
@@ -57,5 +69,13 @@ def detect_dominance(
         "gini_coefficient": round(gini, 3),
         "top_k_concentration_share_pct": round(top_k_share, 2),
         "pareto_80_rule_ratio": f"Top {pareto_category_ratio}% categories contribute 80% of total volume",
-        "top_contributors": top_items
+        "top_contributors": top_items,
+        "sql": [sql],
+        "evidence": evidence(
+            operator="dominance",
+            method="gini",
+            sql=[sql],
+            rows_used=int(n),
+            caveats=["Gini and top-k share are descriptive. They are not a significance test."],
+        ),
     }
