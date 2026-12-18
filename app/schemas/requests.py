@@ -174,6 +174,7 @@ class SemanticQueryRequest(BaseModel):
     order_by: Optional[str] = None
     limit: int = 100
     endorsed_only: Optional[bool] = None
+    as_of: Optional[str] = None
 
 class CleanTableRequest(BaseModel):
     session_id: str
@@ -409,6 +410,8 @@ class MetricCompareRequest(BaseModel):
     time: TimeContract
     filters: Dict[str,str] = Field(default_factory=dict,max_length=8)
     invalid_rows: Literal['reject','exclude'] = 'reject'
+    # None follows workspace rules on the REST path. MCP tools force True unless the caller sends False.
+    endorsed_only: Optional[bool] = None
 
 class DecompositionRequest(MetricCompareRequest):
     mode: Literal['dimension','ratio','ratio_dimension','profit'] = 'dimension'
@@ -578,7 +581,7 @@ class ContextResolveRequest(BaseModel):
 class DbtSemanticYamlImportRequest(BaseModel):
     session_id: str = "_global"
     yaml_content: str
-    default_endorsement_status: Literal["endorsed", "draft", "deprecated", "warning"] = "endorsed"
+    default_endorsement_status: Literal["endorsed", "draft", "deprecated", "warning"] = "draft"
 
 
 class ExportPlaybookRequest(BaseModel):

@@ -297,10 +297,15 @@ def memory_olap_aggregation(
     )
     return json.dumps({"status": "success", "result": res}, ensure_ascii=False)
 
-@mcp.tool(name="duckdb_sql_sandbox", description="Execute read-only SQL directly against DuckDB in-memory session. Optional endorsed_only enforces Context Studio endorsement guardrails on referenced session tables.")
+def _mcp_endorsed(endorsed_only: Optional[bool]) -> bool:
+    """Agent/MCP path fails closed. Only an explicit false opts out of endorsement."""
+    return endorsed_only is not False
+
+
+@mcp.tool(name="duckdb_sql_sandbox", description="Execute read-only SQL directly against DuckDB in-memory session. endorsed_only defaults to true on this MCP tool; pass false to opt out. Dashboard REST SQL is unchanged and still follows the workspace rule.")
 def duckdb_sql_sandbox(session_id: str, sql_query: str, limit: int = 100, endorsed_only: Optional[bool] = None) -> str:
     try:
-        res = run_duckdb_sql(session_id, sql_query, limit, endorsed_only=endorsed_only)
+        res = run_duckdb_sql(session_id, sql_query, limit, endorsed_only=_mcp_endorsed(endorsed_only))
     except (ValueError, PermissionError) as exc:
         return json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False)
     return json.dumps({"status": "success", "result": res}, ensure_ascii=False)
@@ -438,7 +443,7 @@ def inspect_trace_and_replay(session_id: str, dataset_name: str, trace_id: Optio
 
 # ---------------- Modern Data Stack (MDS) Tools ----------------
 
-@mcp.tool(name="query_semantic_metric", description="Query standardized business metrics from Semantic Metric Store with auto-compiled SQL. Optional endorsed_only restricts queries to endorsed metrics/models.")
+@mcp.tool(name="query_semantic_metric", description="Query standardized business metrics from Semantic Metric Store with auto-compiled SQL. endorsed_only defaults to true unless explicitly false. Pass as_of to compile the endorsed definition known at that time; overlapping definitions return UNDETERMINED and no SQL.")
 def query_semantic_metric(
     session_id: str,
     metric_names: List[str],
@@ -447,18 +452,49 @@ def query_semantic_metric(
     order_by: Optional[str] = None,
     limit: int = 100,
     endorsed_only: Optional[bool] = None,
+    as_of: Optional[str] = None,
 ) -> str:
-    from app.catalog.context_studio import get_context_studio
     store = get_semantic_store(session_id)
-    studio = get_context_studio(session_id)
-    enforce_endorsed = (
-        studio.get_workspace_rules().endorsed_only_default
-        if endorsed_only is None
-        else bool(endorsed_only)
-    )
+    enforce_endorsed = _mcp_endorsed(endorsed_only)
     try:
-        warnings = store.check_endorsement_warnings(metric_names, endorsed_only=enforce_endorsed)
-        sql = store.compile_governed(metric_names, dimensions, filters, order_by=order_by, limit=limit)
+        if as_of:
+            decision = store.query_as_of(
+                metric_names, as_of, dimensions, filters, order_by=order_by, limit=limit,
+            )
+            if decision["status"] == "UNDETERMINED":
+                return json.dumps({
+                    "status": "UNDETERMINED",
+                    "conflicts": decision.get("conflicts") or [],
+                    "sql": [],
+                }, ensure_ascii=False)
+            if decision["status"] != "ANSWERABLE":
+                return json.dumps({
+                    "status": "error",
+                    "message": decision.get("reason"),
+                    "answerability": {
+                        "status": "UNANSWERABLE",
+                        "metric_id": decision.get("metric_id"),
+                        "sql": "",
+                        "reason": decision.get("reason"),
+                    },
+                }, ensure_ascii=False)
+            sql = decision["sql"]
+            warnings = []
+            enforce_endorsed = True
+        elif enforce_endorsed:
+            warnings = []
+            for name in metric_names:
+                gate = store.check_answerable(name)
+                if gate["status"] != "ANSWERABLE":
+                    return json.dumps({
+                        "status": "error",
+                        "message": gate["reason"],
+                        "answerability": gate,
+                    }, ensure_ascii=False)
+            sql = store.compile_governed(metric_names, dimensions, filters, order_by=order_by, limit=limit)
+        else:
+            warnings = store.check_endorsement_warnings(metric_names, endorsed_only=False)
+            sql = store.compile_governed(metric_names, dimensions, filters, order_by=order_by, limit=limit)
         res = run_duckdb_sql(session_id, sql, limit=limit, governed=True, endorsed_only=enforce_endorsed)
     except (ValueError, PermissionError) as exc:
         return json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False)
@@ -1030,16 +1066,22 @@ from app.schemas.requests import MetricCompareRequest, DecompositionRequest, Sen
 @mcp.tool(name='compare_metric', description='Compare a typed metric (sum, ratio of sums, distinct_count, closing_balance) across explicit end-exclusive windows and calendar buckets. Strict mode requires caller completeness watermark; aware timestamps require offsets and IANA timezone. Returns v2 evidence identical to REST. No writes or Agent loop.')
 def compare_metric_tool(request: MetricCompareRequest) -> dict:
     from app.operators.analytical_tools import compare_metric
+    if request.endorsed_only is not False:
+        request = request.model_copy(update={"endorsed_only": True})
     return compare_metric(request)
 
 @mcp.tool(name='decompose_change', description='Independent change decomposition: additive dimension (sum only), numerator/denominator ratio midpoint, ratio_dimension (any ratio metric by one dimension: exact-midpoint within-member rate effect + denominator-share mix effect; requires ratio metric, dimension and non-negative denominators; accounting allocation not causal; per-dimension results are not additive across dimensions), or validated hierarchical profit midpoint with field mapping. Returns full reconciliation and Top-K omitted contribution, v2 evidence. Contribution is not causality. Uses the same metric/time contract as compare_metric.')
 def decompose_change_tool(request: DecompositionRequest) -> dict:
     from app.operators.analytical_tools import decompose_change
+    if request.endorsed_only is not False:
+        request = request.model_copy(update={"endorsed_only": True})
     return decompose_change(request)
 
 @mcp.tool(name='analyze_sensitivity', description='Independent read-only anomaly sensitivity: baseline-fitted Z-score/IQR/MAD, optional group cohorts, row or entity exclusion, original versus reviewed typed metric comparisons. Zero dispersion/missing reference groups are unscored and retained; no source rows are deleted. Returns candidate truncation, population counts and v2 evidence.')
 def analyze_sensitivity_tool(request: SensitivityRequest) -> dict:
     from app.operators.analytical_tools import analyze_sensitivity
+    if request.endorsed_only is not False:
+        request = request.model_copy(update={"endorsed_only": True})
     return analyze_sensitivity(request)
 
 from app.schemas.requests import OrderInvestigationRequest
@@ -1162,7 +1204,7 @@ def resolve_session_context(
 def import_dbt_semantic_yaml(
     yaml_content: str,
     session_id: str = "_global",
-    default_endorsement_status: str = "endorsed",
+    default_endorsement_status: str = "draft",
 ) -> str:
     store = get_semantic_store(session_id)
     try:

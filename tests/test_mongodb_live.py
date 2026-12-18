@@ -123,7 +123,7 @@ def test_readonly_mongo_http_and_stdio(live_directory):
                 listed = await client.call_tool("list_session_datasets", {"session_id": imported["session_id"]})
                 assert password not in listed.content[0].text
                 result = await client.call_tool("duckdb_sql_sandbox",
-                                                {"session_id": imported["session_id"], "sql_query": query})
+                                                {"session_id": imported["session_id"], "sql_query": query, "endorsed_only": False})
                 assert json.loads(result.content[0].text)["result"]["data"] == expected
 
         asyncio.run(check_mcp())

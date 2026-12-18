@@ -12,6 +12,15 @@ _FORBIDDEN_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Function-call shapes only. A quoted column named "read_parquet" has no '('.
+# Whitespace and comments may sit between the name and the opening parenthesis.
+# Shared with the read-only SQL sandbox so DAG models cannot smuggle a file scan.
+EXTERNAL_FN_RE = re.compile(
+    r'(?:(?:"|\b)(?:read_csv|read_csv_auto|read_parquet|read_json|read_json_auto|read_blob|read_text'
+    r'|iceberg_scan|postgres_scan|mysql_scan|sqlite_scan|httpfs|query_table)(?:"|\b))(?:\s|/\*[\s\S]*?\*/|--[^\n]*(?:\n|$))*\(',
+    re.IGNORECASE,
+)
+
 
 def safe_ident(name: str) -> str:
     """Validate a bare identifier and return it double-quoted."""
@@ -89,4 +98,8 @@ def safe_model_sql(sql: str) -> str:
     stmt_type = str(getattr(statements[0], "type", ""))
     if not stmt_type.endswith(("SELECT", "EXPLAIN")):
         raise ValueError(f"Invalid model SQL: must be a read-only query, got {stmt_type}")
+    if EXTERNAL_FN_RE.search(sql):
+        raise ValueError(
+            "Invalid model SQL: external file scans such as read_parquet( are forbidden"
+        )
     return sql

@@ -68,6 +68,18 @@ class MetadataDB:
                 denominator_metric TEXT,
                 created_at TEXT
             );
+            CREATE TABLE IF NOT EXISTS semantic_metric_versions (
+                version_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                definition_hash TEXT NOT NULL,
+                valid_from TEXT,
+                valid_to TEXT,
+                known_at TEXT,
+                supersedes TEXT,
+                endorsement_status TEXT,
+                payload_json TEXT NOT NULL,
+                created_at TEXT
+            );
 
                         CREATE TABLE IF NOT EXISTS ontology_objects (
                 name TEXT PRIMARY KEY,
@@ -208,6 +220,11 @@ class MetadataDB:
                 "ALTER TABLE semantic_metrics ADD COLUMN endorsement_status TEXT DEFAULT 'draft'",
                 "ALTER TABLE semantic_metrics ADD COLUMN endorsement_note TEXT DEFAULT ''",
                 "ALTER TABLE semantic_metrics ADD COLUMN endorsed_by TEXT",
+                "ALTER TABLE semantic_metrics ADD COLUMN valid_from TEXT",
+                "ALTER TABLE semantic_metrics ADD COLUMN valid_to TEXT",
+                "ALTER TABLE semantic_metrics ADD COLUMN known_at TEXT",
+                "ALTER TABLE semantic_metrics ADD COLUMN definition_hash TEXT",
+                "ALTER TABLE semantic_metrics ADD COLUMN supersedes TEXT",
                 "ALTER TABLE catalog_tables ADD COLUMN endorsement_status TEXT DEFAULT 'draft'",
                 "ALTER TABLE catalog_tables ADD COLUMN endorsement_note TEXT DEFAULT ''",
                 "ALTER TABLE catalog_tables ADD COLUMN endorsed_by TEXT",
@@ -331,8 +348,9 @@ class MetadataDB:
                     name, display_name, description, table_name, formula,
                     aggregation_type, dimensions_json, filter_expr, format,
                     numerator_metric, denominator_metric,
-                    endorsement_status, endorsement_note, endorsed_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                    endorsement_status, endorsement_note, endorsed_by, created_at,
+                    valid_from, valid_to, known_at, definition_hash, supersedes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?)
                 ON CONFLICT(name) DO UPDATE SET
                     display_name=excluded.display_name,
                     description=excluded.description,
@@ -346,7 +364,12 @@ class MetadataDB:
                     denominator_metric=excluded.denominator_metric,
                     endorsement_status=excluded.endorsement_status,
                     endorsement_note=excluded.endorsement_note,
-                    endorsed_by=excluded.endorsed_by
+                    endorsed_by=excluded.endorsed_by,
+                    valid_from=excluded.valid_from,
+                    valid_to=excluded.valid_to,
+                    known_at=excluded.known_at,
+                    definition_hash=excluded.definition_hash,
+                    supersedes=excluded.supersedes
                 """, (
                     metric_dict["name"],
                     metric_dict.get("display_name"),
@@ -362,7 +385,13 @@ class MetadataDB:
                     metric_dict.get("endorsement_status") or "draft",
                     metric_dict.get("endorsement_note") or "",
                     metric_dict.get("endorsed_by"),
+                    metric_dict.get("valid_from"),
+                    metric_dict.get("valid_to"),
+                    metric_dict.get("known_at"),
+                    metric_dict.get("definition_hash"),
+                    metric_dict.get("supersedes"),
                 ))
+                self._insert_metric_version(conn, metric_dict)
 
     def get_metric(self, name: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -395,7 +424,67 @@ class MetadataDB:
             "endorsement_status": (r["endorsement_status"] if "endorsement_status" in keys else None) or "draft",
             "endorsement_note": (r["endorsement_note"] if "endorsement_note" in keys else None) or "",
             "endorsed_by": r["endorsed_by"] if "endorsed_by" in keys else None,
+            "valid_from": r["valid_from"] if "valid_from" in keys else None,
+            "valid_to": r["valid_to"] if "valid_to" in keys else None,
+            "known_at": r["known_at"] if "known_at" in keys else None,
+            "definition_hash": r["definition_hash"] if "definition_hash" in keys else None,
+            "supersedes": r["supersedes"] if "supersedes" in keys else None,
         }
+
+    def _insert_metric_version(self, conn: sqlite3.Connection, metric_dict: Dict[str, Any]) -> None:
+        """Append a definition version. Never replaces a different hash that still covers the same interval."""
+        import hashlib
+        name = metric_dict["name"]
+        definition_hash = metric_dict.get("definition_hash") or ""
+        known_at = metric_dict.get("known_at") or ""
+        valid_from = metric_dict.get("valid_from") or ""
+        valid_to = metric_dict.get("valid_to") or ""
+        supersedes = metric_dict.get("supersedes") or ""
+        version_id = hashlib.sha256(
+            "|".join([name, definition_hash, known_at, valid_from, valid_to, supersedes]).encode()
+        ).hexdigest()[:32]
+        conn.execute("""
+            INSERT INTO semantic_metric_versions (
+                version_id, name, definition_hash, valid_from, valid_to, known_at,
+                supersedes, endorsement_status, payload_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(version_id) DO UPDATE SET
+                endorsement_status=excluded.endorsement_status,
+                payload_json=excluded.payload_json
+        """, (
+            version_id,
+            name,
+            definition_hash,
+            metric_dict.get("valid_from"),
+            metric_dict.get("valid_to"),
+            metric_dict.get("known_at"),
+            metric_dict.get("supersedes"),
+            metric_dict.get("endorsement_status") or "draft",
+            json.dumps(metric_dict, ensure_ascii=False, default=str),
+        ))
+
+    def list_metric_versions(self, name: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            with self._get_conn() as conn:
+                rows = conn.execute(
+                    "SELECT payload_json, definition_hash, valid_from, valid_to, known_at, supersedes, endorsement_status "
+                    "FROM semantic_metric_versions WHERE name=? ORDER BY known_at",
+                    (name,),
+                ).fetchall()
+                out: List[Dict[str, Any]] = []
+                for row in rows:
+                    payload = json.loads(row["payload_json"] or "{}")
+                    if not isinstance(payload, dict):
+                        continue
+                    payload["definition_hash"] = row["definition_hash"] or payload.get("definition_hash")
+                    payload["valid_from"] = row["valid_from"]
+                    payload["valid_to"] = row["valid_to"]
+                    payload["known_at"] = row["known_at"]
+                    payload["supersedes"] = row["supersedes"]
+                    payload["endorsement_status"] = row["endorsement_status"] or payload.get("endorsement_status") or "draft"
+                    payload["name"] = name
+                    out.append(payload)
+                return out
 
     # --- DAG Model Methods ---
     def save_dag_model(self, model_dict: Dict[str, Any]):

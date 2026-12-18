@@ -95,6 +95,7 @@ async def test_dag_tools_materialize_nested_json_in_one_session(tmp_path):
                 "duckdb_sql_sandbox",
                 session_id=session_id,
                 sql_query="SELECT region, rank, product FROM ranked_items ORDER BY rank",
+                endorsed_only=False,
             )
             assert query["status"] == "success"
             assert query["result"]["data"] == [
@@ -110,6 +111,7 @@ async def test_dag_tools_materialize_nested_json_in_one_session(tmp_path):
                 "duckdb_sql_sandbox",
                 session_id=other_session,
                 sql_query="SHOW TABLES",
+                endorsed_only=False,
             )
             assert isolated_query["status"] == "success"
             assert isolated_query["result"]["data"] == [{"name": "raw_rankings"}]
